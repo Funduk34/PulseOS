@@ -84,8 +84,16 @@ fn run_build() -> Result<(), String> {
     let root = workspace_root();
     run_cargo(
         &root,
-        &["build", "-p", "pulse-abi", "--target", USER_TARGET],
-        "pulse-abi target build",
+        &[
+            "build",
+            "-p",
+            "pulse-abi",
+            "-p",
+            "pulse-gfx",
+            "--target",
+            USER_TARGET,
+        ],
+        "os crates target build",
     )?;
     let kernel_dir = resolve_ferrum_kernel_dir(&root)?;
     println!("ferrum-kernel: {}", kernel_dir.display());
@@ -97,17 +105,24 @@ fn run_check() -> Result<(), String> {
     let root = workspace_root();
     run_cargo(
         &root,
-        &["test", "-p", "pulse-abi"],
-        "pulse-abi host tests",
+        &["test", "-p", "pulse-abi", "-p", "pulse-gfx"],
+        "os crates host tests",
     )?;
     run_cargo(
         &root,
-        &["check", "-p", "pulse-abi", "--target", USER_TARGET],
-        "pulse-abi target check",
+        &[
+            "check",
+            "-p",
+            "pulse-abi",
+            "-p",
+            "pulse-gfx",
+            "--target",
+            USER_TARGET,
+        ],
+        "os crates target check",
     )?;
     let kernel_dir = resolve_ferrum_kernel_dir(&root)?;
     println!("ferrum-kernel: {}", kernel_dir.display());
     println!("check ok");
     Ok(())
 }
-

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pulse-abi", "xtask"]
+members = ["crates/pulse-abi", "crates/pulse-gfx", "xtask"]
 default-members = ["xtask"]
 
 [profile.dev]
@@ -8,4 +8,3 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
-

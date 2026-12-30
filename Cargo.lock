@@ -7,5 +7,12 @@ name = "pulse-abi"
 version = "0.1.0"
 
 [[package]]
+name = "pulse-gfx"
+version = "0.1.0"
+dependencies = [
+ "pulse-abi",
+]
+
+[[package]]
 name = "xtask"
 version = "0.1.0"
