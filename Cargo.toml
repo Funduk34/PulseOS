@@ -3,7 +3,9 @@ resolver = "3"
 members = [
     "crates/pulse-abi",
     "crates/pulse-gfx",
+    "crates/pulse-rt",
     "crates/pulse-ui",
+    "apps/desktop",
     "sim/pulse-sim",
     "xtask",
 ]

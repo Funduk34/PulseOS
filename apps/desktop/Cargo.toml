@@ -1,0 +1,10 @@
+[package]
+name = "desktop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+pulse-abi = { path = "../../crates/pulse-abi" }
+pulse-gfx = { path = "../../crates/pulse-gfx" }
+pulse-rt = { path = "../../crates/pulse-rt" }
+pulse-ui = { path = "../../crates/pulse-ui" }

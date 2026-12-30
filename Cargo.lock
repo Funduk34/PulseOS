@@ -3,11 +3,28 @@
 version = 4
 
 [[package]]
+name = "desktop"
+version = "0.1.0"
+dependencies = [
+ "pulse-abi",
+ "pulse-gfx",
+ "pulse-rt",
+ "pulse-ui",
+]
+
+[[package]]
 name = "pulse-abi"
 version = "0.1.0"
 
 [[package]]
 name = "pulse-gfx"
+version = "0.1.0"
+dependencies = [
+ "pulse-abi",
+]
+
+[[package]]
+name = "pulse-rt"
 version = "0.1.0"
 dependencies = [
  "pulse-abi",

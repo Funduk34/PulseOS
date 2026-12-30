@@ -93,14 +93,19 @@ fn run_build() -> Result<(), String> {
             "pulse-gfx",
             "-p",
             "pulse-ui",
+            "-p",
+            "pulse-rt",
+            "-p",
+            "desktop",
             "--target",
             USER_TARGET,
         ],
-        "os crates target build",
+        "os crates and desktop target build",
     )?;
     run_cargo(&root, &["build", "-p", "pulse-sim"], "pulse-sim build")?;
     let kernel_dir = resolve_ferrum_kernel_dir(&root)?;
     println!("ferrum-kernel: {}", kernel_dir.display());
+    println!("desktop elf: {}", root.join("target").join(USER_TARGET).join("debug").join("desktop").display());
     println!("build ok");
     Ok(())
 }
@@ -109,7 +114,17 @@ fn run_check() -> Result<(), String> {
     let root = workspace_root();
     run_cargo(
         &root,
-        &["test", "-p", "pulse-abi", "-p", "pulse-gfx", "-p", "pulse-ui"],
+        &[
+            "test",
+            "-p",
+            "pulse-abi",
+            "-p",
+            "pulse-gfx",
+            "-p",
+            "pulse-ui",
+            "-p",
+            "pulse-rt",
+        ],
         "os crates host tests",
     )?;
     run_cargo(
@@ -122,10 +137,14 @@ fn run_check() -> Result<(), String> {
             "pulse-gfx",
             "-p",
             "pulse-ui",
+            "-p",
+            "pulse-rt",
+            "-p",
+            "desktop",
             "--target",
             USER_TARGET,
         ],
-        "os crates target check",
+        "os crates and desktop target check",
     )?;
     run_cargo(&root, &["check", "-p", "pulse-sim"], "pulse-sim check")?;
     let kernel_dir = resolve_ferrum_kernel_dir(&root)?;
