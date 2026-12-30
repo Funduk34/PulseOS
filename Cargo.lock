@@ -19,6 +19,15 @@ version = "0.1.0"
 dependencies = [
  "pulse-abi",
  "pulse-gfx",
+ "pulse-ui",
+]
+
+[[package]]
+name = "pulse-ui"
+version = "0.1.0"
+dependencies = [
+ "pulse-abi",
+ "pulse-gfx",
 ]
 
 [[package]]

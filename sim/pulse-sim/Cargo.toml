@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 pulse-abi = { path = "../../crates/pulse-abi" }
 pulse-gfx = { path = "../../crates/pulse-gfx" }
+pulse-ui = { path = "../../crates/pulse-ui" }

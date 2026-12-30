@@ -33,6 +33,7 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_QUIT: u32 = 0x0012;
+const WM_SETCURSOR: u32 = 0x0020;
 const WM_NCCREATE: u32 = 0x0081;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
@@ -49,6 +50,7 @@ const WM_MBUTTONUP: u32 = 0x0208;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 
 const IDC_ARROW: *const u16 = 32512 as *const u16;
+const HTCLIENT: isize = 1;
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
 
@@ -196,6 +198,7 @@ unsafe extern "system" {
     fn DispatchMessageW(msg: *const MSG) -> LRESULT;
     fn PostQuitMessage(exit_code: i32);
     fn LoadCursorW(instance: HINSTANCE, cursor_name: *const u16) -> HCURSOR;
+    fn SetCursor(cursor: HCURSOR) -> HCURSOR;
     fn GetDC(hwnd: HWND) -> HDC;
     fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
     fn BeginPaint(hwnd: HWND, paint: *mut PAINTSTRUCT) -> HDC;
@@ -538,6 +541,16 @@ unsafe extern "system" fn wnd_proc(
             state.closed = true;
             unsafe { PostQuitMessage(0) };
             0
+        }
+        WM_SETCURSOR => {
+            if (l_param & 0xFFFF) == HTCLIENT {
+                unsafe {
+                    let _ = SetCursor(null_mut());
+                }
+                1
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+            }
         }
         WM_MOUSEMOVE => {
             let (x, y) = unpack_pointer_pos(l_param);

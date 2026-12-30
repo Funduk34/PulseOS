@@ -91,6 +91,8 @@ fn run_build() -> Result<(), String> {
             "pulse-abi",
             "-p",
             "pulse-gfx",
+            "-p",
+            "pulse-ui",
             "--target",
             USER_TARGET,
         ],
@@ -107,7 +109,7 @@ fn run_check() -> Result<(), String> {
     let root = workspace_root();
     run_cargo(
         &root,
-        &["test", "-p", "pulse-abi", "-p", "pulse-gfx"],
+        &["test", "-p", "pulse-abi", "-p", "pulse-gfx", "-p", "pulse-ui"],
         "os crates host tests",
     )?;
     run_cargo(
@@ -118,6 +120,8 @@ fn run_check() -> Result<(), String> {
             "pulse-abi",
             "-p",
             "pulse-gfx",
+            "-p",
+            "pulse-ui",
             "--target",
             USER_TARGET,
         ],
