@@ -10,8 +10,9 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("check") => run_check(),
         Some("build") => run_build(),
+        Some("sim") => run_sim(&args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask <check|build>");
+            eprintln!("usage: cargo xtask <check|build|sim>");
             Ok(())
         }
     };
@@ -95,6 +96,7 @@ fn run_build() -> Result<(), String> {
         ],
         "os crates target build",
     )?;
+    run_cargo(&root, &["build", "-p", "pulse-sim"], "pulse-sim build")?;
     let kernel_dir = resolve_ferrum_kernel_dir(&root)?;
     println!("ferrum-kernel: {}", kernel_dir.display());
     println!("build ok");
@@ -121,8 +123,24 @@ fn run_check() -> Result<(), String> {
         ],
         "os crates target check",
     )?;
+    run_cargo(&root, &["check", "-p", "pulse-sim"], "pulse-sim check")?;
     let kernel_dir = resolve_ferrum_kernel_dir(&root)?;
     println!("ferrum-kernel: {}", kernel_dir.display());
     println!("check ok");
+    Ok(())
+}
+
+fn run_sim(extra_args: &[String]) -> Result<(), String> {
+    let root = workspace_root();
+    let mut cmd = Command::new(cargo_bin());
+    cmd.current_dir(&root)
+        .args(["run", "-p", "pulse-sim", "--"]);
+    cmd.args(extra_args);
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to start pulse-sim: {e}"))?;
+    if !status.success() {
+        return Err("pulse-sim failed".to_string());
+    }
     Ok(())
 }

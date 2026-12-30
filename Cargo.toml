@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pulse-abi", "crates/pulse-gfx", "xtask"]
+members = ["crates/pulse-abi", "crates/pulse-gfx", "sim/pulse-sim", "xtask"]
 default-members = ["xtask"]
 
 [profile.dev]

@@ -14,5 +14,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulse-sim"
+version = "0.1.0"
+dependencies = [
+ "pulse-abi",
+ "pulse-gfx",
+]
+
+[[package]]
 name = "xtask"
 version = "0.1.0"

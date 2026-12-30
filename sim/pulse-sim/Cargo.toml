@@ -1,0 +1,8 @@
+[package]
+name = "pulse-sim"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+pulse-abi = { path = "../../crates/pulse-abi" }
+pulse-gfx = { path = "../../crates/pulse-gfx" }
