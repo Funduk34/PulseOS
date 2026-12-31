@@ -1,4 +1,5 @@
 use core::fmt::{self, Write};
+
 use pulse_abi::{DamageRect, FbInfo, InputEvent, MAX_WRITE_LEN};
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -16,7 +17,13 @@ pub unsafe fn syscall0(num: u64) -> u64 {
         asm!(
             "syscall",
             inlateout("rax") num => ret,
+            lateout("rdi") _,
+            lateout("rsi") _,
+            lateout("rdx") _,
             lateout("rcx") _,
+            lateout("r8") _,
+            lateout("r9") _,
+            lateout("r10") _,
             lateout("r11") _,
             options(nostack),
         );
@@ -32,8 +39,13 @@ pub unsafe fn syscall1(num: u64, arg1: u64) -> u64 {
         asm!(
             "syscall",
             inlateout("rax") num => ret,
-            in("rdi") arg1,
+            inlateout("rdi") arg1 => _,
+            lateout("rsi") _,
+            lateout("rdx") _,
             lateout("rcx") _,
+            lateout("r8") _,
+            lateout("r9") _,
+            lateout("r10") _,
             lateout("r11") _,
             options(nostack),
         );
@@ -49,9 +61,13 @@ pub unsafe fn syscall2(num: u64, arg1: u64, arg2: u64) -> u64 {
         asm!(
             "syscall",
             inlateout("rax") num => ret,
-            in("rdi") arg1,
-            in("rsi") arg2,
+            inlateout("rdi") arg1 => _,
+            inlateout("rsi") arg2 => _,
+            lateout("rdx") _,
             lateout("rcx") _,
+            lateout("r8") _,
+            lateout("r9") _,
+            lateout("r10") _,
             lateout("r11") _,
             options(nostack),
         );
@@ -67,10 +83,13 @@ pub unsafe fn syscall3(num: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
         asm!(
             "syscall",
             inlateout("rax") num => ret,
-            in("rdi") arg1,
-            in("rsi") arg2,
-            in("rdx") arg3,
+            inlateout("rdi") arg1 => _,
+            inlateout("rsi") arg2 => _,
+            inlateout("rdx") arg3 => _,
             lateout("rcx") _,
+            lateout("r8") _,
+            lateout("r9") _,
+            lateout("r10") _,
             lateout("r11") _,
             options(nostack),
         );
@@ -121,7 +140,7 @@ pub fn exit(_code: u64) -> ! {
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn yield_now() {
-    let _ = unsafe { syscall0(pulse_abi::draft::SYS_YIELD) };
+    let _ = unsafe { syscall0(draft::SYS_YIELD) };
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
@@ -129,7 +148,7 @@ pub fn yield_now() {}
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn ticks() -> u64 {
-    let ret = unsafe { syscall0(pulse_abi::draft::SYS_TICKS) };
+    let ret = unsafe { syscall0(draft::SYS_TICKS) };
     if ret == ERR_SYSCALL { 0 } else { ret }
 }
 
@@ -161,7 +180,7 @@ pub fn fb_present(src: &[u32], stride_pixels: usize, region: DamageRect) -> bool
     }
     let ret = unsafe {
         syscall3(
-            pulse_abi::draft::SYS_FB_PRESENT,
+            draft::SYS_FB_PRESENT,
             src.as_ptr() as u64,
             stride_pixels as u64,
             (&raw const region) as u64,
@@ -178,7 +197,7 @@ pub fn fb_present(_src: &[u32], _stride_pixels: usize, _region: DamageRect) -> b
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub fn poll_event() -> Option<InputEvent> {
     let mut event = MaybeUninit::<InputEvent>::uninit();
-    let ret = unsafe { syscall1(pulse_abi::draft::SYS_POLL_EVENT, event.as_mut_ptr() as u64) };
+    let ret = unsafe { syscall1(draft::SYS_POLL_EVENT, event.as_mut_ptr() as u64) };
     if ret == 1 {
         Some(unsafe { event.assume_init() })
     } else {
