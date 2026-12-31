@@ -1,6 +1,6 @@
 use pulse_gfx::Rect;
 
-pub const TITLE_BAR_HEIGHT: u32 = 30;
+pub const TITLE_BAR_HEIGHT: u32 = 28;
 pub const CLOSE_BTN_SIZE: u32 = 16;
 pub const WINDOW_RADIUS: u32 = 8;
 pub const SHADOW_OFFSET_X: i32 = 0;
@@ -10,6 +10,8 @@ pub const SHADOW_OFFSET_Y: i32 = 6;
 pub enum WindowKind {
     Welcome,
     SystemInfo,
+    Files,
+    Terminal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,16 +26,24 @@ pub enum WindowHit {
 pub struct Window {
     pub id: u32,
     pub title: &'static str,
+    pub chip_title: &'static str,
     pub rect: Rect,
     pub visible: bool,
     pub kind: WindowKind,
 }
 
 impl Window {
-    pub const fn new(id: u32, title: &'static str, rect: Rect, kind: WindowKind) -> Self {
+    pub const fn new(
+        id: u32,
+        title: &'static str,
+        chip_title: &'static str,
+        rect: Rect,
+        kind: WindowKind,
+    ) -> Self {
         Self {
             id,
             title,
+            chip_title,
             rect,
             visible: true,
             kind,

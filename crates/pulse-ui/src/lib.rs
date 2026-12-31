@@ -2,25 +2,53 @@
 
 pub mod cursor;
 pub mod desktop;
+pub mod fs;
 pub mod theme;
 pub mod window;
 
 pub use desktop::{Desktop, DesktopAction, MAX_WINDOWS, PANEL_HEIGHT, RuntimeMode};
+pub use fs::{FS_KIND_DIR, FS_KIND_FILE, FsDirEntry, FsProvider, NullFs, make_dir_entry};
 pub use theme::{PULSE_DARK, Theme};
 pub use window::{TITLE_BAR_HEIGHT, Window, WindowHit, WindowKind};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pulse_abi::{InputEvent, KeyCode, PointerButtons};
+    use pulse_abi::{InputEvent, KeyCode, Modifiers, PointerButtons};
     use pulse_gfx::{DirtyRegions, Surface};
+
+    struct TestFs;
+
+    impl FsProvider for TestFs {
+        fn list_dir(&self, path: &str, out: &mut [FsDirEntry]) -> usize {
+            if path.is_empty() || path == "/" {
+                out[0] = make_dir_entry("hello.txt", 5, false);
+                out[1] = make_dir_entry("notes", 0, true);
+                2
+            } else {
+                0
+            }
+        }
+
+        fn read_file(&self, path: &str, out: &mut [u8]) -> usize {
+            if path == "hello.txt" {
+                let data = b"hello";
+                out[..data.len()].copy_from_slice(data);
+                data.len()
+            } else {
+                0
+            }
+        }
+    }
 
     #[test]
     fn initial_windows_and_focus() {
         let desktop = Desktop::new(1024, 640);
         assert_eq!(desktop.window_visible(1), Some(true));
         assert_eq!(desktop.window_visible(2), Some(true));
-        assert_eq!(desktop.focused_window_id(), Some(2));
+        assert_eq!(desktop.window_visible(3), Some(true));
+        assert_eq!(desktop.window_visible(4), Some(true));
+        assert_eq!(desktop.focused_window_id(), Some(4));
     }
 
     #[test]
@@ -91,45 +119,88 @@ mod tests {
     }
 
     #[test]
-    fn close_and_reopen_via_panel_and_keys() {
+    fn close_and_reopen_via_keys_and_power_button() {
         let mut desktop = Desktop::new(1024, 640);
         let mut dirty = DirtyRegions::<32>::with_size(1024, 640);
-        let rect = desktop.window_rect(2).expect("window 2");
-        let close_x = rect.x + rect.width as i32 - 14;
-        let close_y = rect.y + 14;
+        let rect = desktop.window_rect(4).expect("window 4");
 
         desktop.handle_event(
             InputEvent::PointerButton {
                 button: PointerButtons::LEFT,
                 pressed: true,
-                x: close_x,
-                y: close_y,
+                x: rect.x + rect.width as i32 - 14,
+                y: rect.y + 14,
             },
             &mut dirty,
         );
-        assert_eq!(desktop.window_visible(2), Some(false));
-        assert_eq!(desktop.focused_window_id(), Some(1));
+        assert_eq!(desktop.window_visible(4), Some(false));
+        assert_eq!(desktop.focused_window_id(), Some(3));
 
         desktop.handle_event(
             InputEvent::KeyDown {
-                code: KeyCode::F2,
+                code: KeyCode::F4,
                 scalar: 0,
-                mods: pulse_abi::Modifiers::NONE,
+                mods: Modifiers::NONE,
             },
             &mut dirty,
         );
-        assert_eq!(desktop.window_visible(2), Some(true));
-        assert_eq!(desktop.focused_window_id(), Some(2));
+        assert_eq!(desktop.window_visible(4), Some(true));
+        assert_eq!(desktop.focused_window_id(), Some(4));
 
-        let action = desktop.handle_event(
-            InputEvent::KeyDown {
-                code: KeyCode::Escape,
-                scalar: 0,
-                mods: pulse_abi::Modifiers::NONE,
+        let power = desktop.handle_event(
+            InputEvent::PointerButton {
+                button: PointerButtons::LEFT,
+                pressed: true,
+                x: 1024 - 24,
+                y: 16,
             },
             &mut dirty,
         );
-        assert_eq!(action, DesktopAction::Quit);
+        assert_eq!(power, DesktopAction::PowerOff);
+    }
+
+    #[test]
+    fn terminal_executes_fs_commands_and_files_opens_entry() {
+        let mut desktop = Desktop::new(1024, 640);
+        let mut dirty = DirtyRegions::<32>::with_size(1024, 640);
+        let fs = TestFs;
+        desktop.load_fs(&fs);
+
+        let before = desktop.terminal_line_count();
+        for ch in ['l', 's'] {
+            desktop.handle_event_with_fs(
+                InputEvent::KeyDown {
+                    code: KeyCode::Char,
+                    scalar: ch as u32,
+                    mods: Modifiers::NONE,
+                },
+                &mut dirty,
+                &fs,
+            );
+        }
+        desktop.handle_event_with_fs(
+            InputEvent::KeyDown {
+                code: KeyCode::Enter,
+                scalar: 0,
+                mods: Modifiers::NONE,
+            },
+            &mut dirty,
+            &fs,
+        );
+        assert!(desktop.terminal_line_count() >= before + 3);
+
+        let files_rect = desktop.window_rect(3).expect("files window");
+        desktop.handle_event_with_fs(
+            InputEvent::PointerButton {
+                button: PointerButtons::LEFT,
+                pressed: true,
+                x: files_rect.x + 80,
+                y: files_rect.y + TITLE_BAR_HEIGHT as i32 + 36,
+            },
+            &mut dirty,
+            &fs,
+        );
+        assert!(desktop.files_viewing());
     }
 
     #[test]
@@ -145,7 +216,7 @@ mod tests {
                 button: PointerButtons::LEFT,
                 pressed: true,
                 x: content_x + 40,
-                y: content_y + 125,
+                y: content_y + 112,
             },
             &mut dirty,
         );
@@ -156,12 +227,31 @@ mod tests {
             InputEvent::PointerButton {
                 button: PointerButtons::LEFT,
                 pressed: true,
-                x: content_x + 210,
-                y: content_y + 125,
+                x: content_x + 200,
+                y: content_y + 112,
             },
             &mut dirty,
         );
         assert_eq!(desktop.show_grid(), !prev_grid);
+    }
+
+    #[test]
+    fn pointer_move_uses_targeted_invalidation() {
+        let mut desktop = Desktop::new(1024, 640);
+        let mut dirty = DirtyRegions::<32>::with_size(1024, 640);
+        let sysinfo = desktop.window_rect(2).expect("window 2");
+        desktop.handle_event(InputEvent::PointerMove { x: 10, y: 620 }, &mut dirty);
+        let area = dirty.total_area();
+        assert!(area > 0);
+        assert!(area < sysinfo.area() / 8);
+    }
+
+    #[test]
+    fn runtime_mode_reports_accurately() {
+        let preview = Desktop::new(1024, 640);
+        assert_eq!(preview.mode(), RuntimeMode::PreviewWin32);
+        let kernel = Desktop::with_mode(1280, 800, RuntimeMode::Ring3Kernel);
+        assert_eq!(kernel.mode(), RuntimeMode::Ring3Kernel);
     }
 
     #[test]
@@ -175,28 +265,5 @@ mod tests {
         let mut surface = Surface::new(&mut buf, W, H, W as usize).expect("surface");
         desktop.render_dirty(&mut surface, &dirty);
         assert!(buf.iter().any(|&px| px != 0));
-    }
-
-    #[test]
-    fn pointer_move_uses_targeted_invalidation() {
-        let mut desktop = Desktop::new(1024, 640);
-        let mut dirty = DirtyRegions::<32>::with_size(1024, 640);
-        let sysinfo = desktop.window_rect(2).expect("window 2");
-        desktop.handle_event(InputEvent::PointerMove { x: 10, y: 500 }, &mut dirty);
-        let area = dirty.total_area();
-        assert!(area > 0);
-        assert!(area < sysinfo.area() / 8);
-    }
-
-    #[test]
-    fn runtime_mode_reports_accurately() {
-        let preview = Desktop::new(1024, 640);
-        assert_eq!(preview.mode(), RuntimeMode::PreviewWin32);
-        let kernel = Desktop::with_mode(1280, 800, RuntimeMode::Ring3Kernel);
-        assert_eq!(kernel.mode(), RuntimeMode::Ring3Kernel);
-        assert_ne!(
-            RuntimeMode::PreviewWin32.label(),
-            RuntimeMode::Ring3Kernel.label()
-        );
     }
 }

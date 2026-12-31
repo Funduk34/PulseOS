@@ -1,4 +1,5 @@
 mod elf;
+mod tar;
 
 use std::env;
 use std::fs;
@@ -9,6 +10,11 @@ const KERNEL_DIR_ENV: &str = "FERRUM_KERNEL_DIR";
 const USER_TARGET: &str = "x86_64-unknown-none";
 const QEMU_DEFAULT_PATH: &str = r"C:\Program Files\qemu\qemu-system-x86_64.exe";
 const OVMF_DEFAULT_PATH: &str = r"C:\Program Files\qemu\share\edk2-x86_64-code.fd";
+
+const WELCOME_TXT: &[u8] = b"Welcome to PulseOS v0.3.0\n\nRunning in Ring 3 on ferrum-kernel v0.3.0.\nBackbuffer allocated dynamically via SYS_MMAP.\nRoot filesystem mounted from ustar initrd.\n\nTry the Terminal window or click files here.\n";
+const ABOUT_TXT: &[u8] = b"PulseOS v0.3.0\nArch   : x86_64 (no_std, zero external crates)\nKernel : ferrum-kernel v0.3.0 (PAT WC, mmap, VFS)\nDisplay: XRGB8888 software compositor + dirty rects\nInput  : PS/2 keyboard IRQ1 + wheel mouse IRQ12\n";
+const ROADMAP_TXT: &[u8] = b"PulseOS Roadmap\n\n[x] v0.1 - pulse-abi, pulse-gfx, pulse-ui, ELF64\n[x] v0.2 - targeted redraw, culling, release LTO\n[x] v0.3 - mmap backbuffer, initrd VFS, Files, Terminal\n[ ] v0.4 - crisp 8x16 font, window resize & minimize\n[ ] v0.5 - multi-process apps, spawn/wait, IPC/shm\n";
+const SHORTCUTS_TXT: &[u8] = b"Shortcuts\n\nF1    : Welcome\nF2    : System Info\nF3    : Files\nF4    : Terminal\nTab   : Cycle focus\nR     : Full redraw\nWheel : Scroll Files / Terminal\nEsc   : Exit\n";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -103,7 +109,7 @@ fn run_cargo(root: &Path, args: &[&str], label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_desktop_elf(root: &Path, release: bool) -> Result<PathBuf, String> {
+fn validate_desktop_elf(root: &Path, release: bool) -> Result<(PathBuf, Vec<u8>), String> {
     let elf_path = desktop_elf_path(root, release);
     let bytes = fs::read(&elf_path)
         .map_err(|e| format!("failed to read {}: {e}", elf_path.display()))?;
@@ -130,7 +136,18 @@ fn validate_desktop_elf(root: &Path, release: bool) -> Result<PathBuf, String> {
         );
     }
 
-    Ok(elf_path)
+    Ok((elf_path, bytes))
+}
+
+fn build_initrd(desktop_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut archive = tar::TarArchive::new();
+    archive.add_file("desktop", desktop_bytes)?;
+    archive.add_file("welcome.txt", WELCOME_TXT)?;
+    archive.add_file("about.txt", ABOUT_TXT)?;
+    archive.add_dir("notes")?;
+    archive.add_file("notes/roadmap.txt", ROADMAP_TXT)?;
+    archive.add_file("notes/shortcuts.txt", SHORTCUTS_TXT)?;
+    Ok(archive.finish())
 }
 
 fn build_target_crates(root: &Path, release: bool) -> Result<(), String> {
@@ -206,7 +223,8 @@ fn resolve_kernel_bin(kernel_dir: &Path, release: bool) -> Option<PathBuf> {
 fn run_stage(release: bool) -> Result<PathBuf, String> {
     let root = workspace_root();
     build_target_crates(&root, release)?;
-    let desktop_path = validate_desktop_elf(&root, release)?;
+    let (_desktop_path, desktop_bytes) = validate_desktop_elf(&root, release)?;
+    let initrd_bytes = build_initrd(&desktop_bytes)?;
     let kernel_dir = resolve_ferrum_kernel_dir(&root)?;
 
     let esp_dir = root.join("target").join("esp");
@@ -215,16 +233,18 @@ fn run_stage(release: bool) -> Result<PathBuf, String> {
     fs::create_dir_all(&efi_boot_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&boot_dir).map_err(|e| e.to_string())?;
 
+    let _ = fs::remove_file(boot_dir.join("desktop"));
     let limine_conf = root.join("limine.conf");
     fs::copy(&limine_conf, esp_dir.join("limine.conf"))
         .map_err(|e| format!("failed to copy limine.conf: {e}"))?;
-    fs::copy(&desktop_path, boot_dir.join("desktop"))
-        .map_err(|e| format!("failed to copy desktop elf: {e}"))?;
+    let initrd_path = boot_dir.join("initrd");
+    fs::write(&initrd_path, &initrd_bytes)
+        .map_err(|e| format!("failed to write initrd: {e}"))?;
 
     if let Some(kernel_bin) = resolve_kernel_bin(&kernel_dir, release) {
         fs::copy(&kernel_bin, boot_dir.join("kernel"))
             .map_err(|e| format!("failed to copy kernel binary: {e}"))?;
-        println!("staged kernel:  {}", kernel_bin.display());
+        println!("staged kernel: {}", kernel_bin.display());
     } else {
         println!(
             "note: prebuilt kernel not found in {} (build ferrum-kernel first)",
@@ -236,7 +256,7 @@ fn run_stage(release: bool) -> Result<PathBuf, String> {
     if limine_efi.is_file() {
         fs::copy(&limine_efi, efi_boot_dir.join("BOOTX64.EFI"))
             .map_err(|e| format!("failed to copy BOOTX64.EFI: {e}"))?;
-        println!("staged efi:     {}", efi_boot_dir.join("BOOTX64.EFI").display());
+        println!("staged efi:    {}", efi_boot_dir.join("BOOTX64.EFI").display());
     } else {
         println!(
             "note: BOOTX64.EFI not found at {} (run cargo xtask build in ferrum-kernel to fetch it)",
@@ -244,8 +264,12 @@ fn run_stage(release: bool) -> Result<PathBuf, String> {
         );
     }
 
-    println!("staged desktop: {}", boot_dir.join("desktop").display());
-    println!("staged esp:     {}", esp_dir.display());
+    println!(
+        "staged initrd: {} ({} bytes)",
+        initrd_path.display(),
+        initrd_bytes.len()
+    );
+    println!("staged esp:    {}", esp_dir.display());
     println!("stage ok [{}]", profile_dir(release));
     Ok(esp_dir)
 }
@@ -262,7 +286,7 @@ fn find_qemu() -> PathBuf {
 fn run_qemu(release: bool) -> Result<(), String> {
     let root = workspace_root();
     let esp_dir = run_stage(release)?;
-    for rel in ["boot/kernel", "boot/desktop", "EFI/BOOT/BOOTX64.EFI"] {
+    for rel in ["boot/kernel", "boot/initrd", "EFI/BOOT/BOOTX64.EFI"] {
         let path = esp_dir.join(rel);
         if !path.is_file() {
             return Err(format!("missing staged boot file: {}", path.display()));

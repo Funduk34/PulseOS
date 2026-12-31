@@ -1,30 +1,53 @@
 #![no_std]
 #![no_main]
 
-use core::cell::UnsafeCell;
 use core::fmt::Write;
 use core::panic::PanicInfo;
+use core::slice;
 
 use pulse_gfx::{DirtyRegions, Surface};
-use pulse_rt::DebugConsole;
-use pulse_ui::{Desktop, DesktopAction, RuntimeMode};
+use pulse_rt::{DebugConsole, PROT_READ, PROT_WRITE};
+use pulse_ui::{Desktop, DesktopAction, FsDirEntry, FsProvider, RuntimeMode};
 
-const MAX_WIDTH: usize = 1280;
-const MAX_HEIGHT: usize = 800;
-const MAX_PIXELS: usize = MAX_WIDTH * MAX_HEIGHT;
 const KERNEL_HZ: u64 = 100;
 
-#[repr(transparent)]
-struct BackBuffer(UnsafeCell<[u32; MAX_PIXELS]>);
+struct KernelFs;
 
-unsafe impl Sync for BackBuffer {}
+impl FsProvider for KernelFs {
+    fn list_dir(&self, path: &str, out: &mut [FsDirEntry]) -> usize {
+        let mut count = 0usize;
+        while count < out.len() {
+            match pulse_rt::fs_readdir(path, count) {
+                Some(entry) => {
+                    out[count] = entry;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        count
+    }
 
-static BACKBUFFER: BackBuffer = BackBuffer(UnsafeCell::new([0u32; MAX_PIXELS]));
+    fn read_file(&self, path: &str, out: &mut [u8]) -> usize {
+        let Some(fd) = pulse_rt::fs_open(path) else {
+            return 0;
+        };
+        let mut total = 0usize;
+        while total < out.len() {
+            match pulse_rt::fs_read(fd, &mut out[total..]) {
+                Some(0) | None => break,
+                Some(got) => total += got,
+            }
+        }
+        let _ = pulse_rt::fs_close(fd);
+        total
+    }
+}
 
 #[unsafe(link_section = ".text._start")]
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    pulse_rt::write_str("pulse desktop starting\n");
+    pulse_rt::write_str("pulse desktop v0.3 starting\n");
 
     let info = match pulse_rt::fb_info() {
         Some(fb) => fb,
@@ -34,12 +57,36 @@ pub extern "C" fn _start() -> ! {
         }
     };
 
-    let width = (info.width as usize).min(MAX_WIDTH) as u32;
-    let height = (info.height as usize).min(MAX_HEIGHT) as u32;
+    let width = info.width;
+    let height = info.height;
     let stride = width as usize;
-    let pixels = unsafe { &mut *BACKBUFFER.0.get() };
+    let pixel_count = match stride.checked_mul(height as usize) {
+        Some(n) if n > 0 => n,
+        _ => {
+            pulse_rt::write_str("pulse desktop: invalid framebuffer dimensions\n");
+            pulse_rt::exit(2);
+        }
+    };
+    let buf_bytes = match pixel_count.checked_mul(4) {
+        Some(n) => n,
+        None => {
+            pulse_rt::write_str("pulse desktop: framebuffer size overflow\n");
+            pulse_rt::exit(2);
+        }
+    };
 
+    let buf_ptr = match pulse_rt::mmap(buf_bytes, PROT_READ | PROT_WRITE) {
+        Some(ptr) => ptr,
+        None => {
+            pulse_rt::write_str("pulse desktop: sys_mmap failed\n");
+            pulse_rt::exit(3);
+        }
+    };
+    let pixels = unsafe { slice::from_raw_parts_mut(buf_ptr as *mut u32, pixel_count) };
+
+    let fs = KernelFs;
     let mut desktop = Desktop::with_mode(width, height, RuntimeMode::Ring3Kernel);
+    desktop.load_fs(&fs);
     let mut dirty = DirtyRegions::<32>::with_size(width, height);
     desktop.invalidate_all(&mut dirty);
 
@@ -47,9 +94,17 @@ pub extern "C" fn _start() -> ! {
 
     loop {
         while let Some(event) = pulse_rt::poll_event() {
-            if desktop.handle_event(event, &mut dirty) == DesktopAction::Quit {
-                pulse_rt::write_str("pulse desktop exit\n");
-                pulse_rt::exit(0);
+            match desktop.handle_event_with_fs(event, &mut dirty, &fs) {
+                DesktopAction::None => {}
+                DesktopAction::Quit => {
+                    pulse_rt::write_str("pulse desktop exit\n");
+                    let _ = pulse_rt::munmap(buf_ptr, buf_bytes);
+                    pulse_rt::exit(0);
+                }
+                DesktopAction::PowerOff => {
+                    pulse_rt::write_str("pulse desktop poweroff\n");
+                    pulse_rt::poweroff();
+                }
             }
         }
 
@@ -57,11 +112,11 @@ pub extern "C" fn _start() -> ! {
         desktop.set_uptime_secs(uptime_secs, &mut dirty);
 
         if !dirty.is_empty() {
-            if let Some(mut surface) = Surface::new(&mut pixels[..], width, height, stride) {
+            if let Some(mut surface) = Surface::new(pixels, width, height, stride) {
                 desktop.render_dirty(&mut surface, &dirty);
             }
             for &region in dirty.as_slice() {
-                let _ = pulse_rt::fb_present(&pixels[..], stride, region);
+                let _ = pulse_rt::fb_present(pixels, stride, region);
             }
             dirty.clear();
         } else {

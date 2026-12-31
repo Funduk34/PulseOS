@@ -1,23 +1,64 @@
 #![no_std]
 
+use core::mem::{align_of, size_of};
+
 pub const USER_ADDR_LIMIT: u64 = 0x0000_8000_0000_0000;
 pub const USER_CODE_BASE: u64 = 0x0000_0000_0040_0000;
 pub const USER_STACK_BASE: u64 = 0x0000_0000_0080_0000;
 pub const MAX_WRITE_LEN: usize = 4096;
 
+pub const SYS_READ: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
+pub const SYS_OPEN: u64 = 2;
+pub const SYS_CLOSE: u64 = 3;
+pub const SYS_MMAP: u64 = 9;
+pub const SYS_MUNMAP: u64 = 11;
+pub const SYS_YIELD: u64 = 24;
 pub const SYS_EXIT: u64 = 60;
+pub const SYS_TICKS: u64 = 228;
+pub const SYS_FB_INFO: u64 = 256;
+pub const SYS_FB_PRESENT: u64 = 257;
+pub const SYS_POLL_EVENT: u64 = 258;
+pub const SYS_POWEROFF: u64 = 259;
+pub const SYS_READDIR: u64 = 260;
+
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+pub const PROT_EXEC: u64 = 4;
+
+pub const FS_KIND_FILE: u32 = 0;
+pub const FS_KIND_DIR: u32 = 1;
 
 pub const ERR_SYSCALL: u64 = u64::MAX;
 pub const FAULT_EXIT_BASE: u64 = 128;
 
-pub mod draft {
-    pub const SYS_READ: u64 = 0;
-    pub const SYS_YIELD: u64 = 24;
-    pub const SYS_TICKS: u64 = 228;
-    pub const SYS_FB_INFO: u64 = 256;
-    pub const SYS_FB_PRESENT: u64 = 257;
-    pub const SYS_POLL_EVENT: u64 = 258;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsDirEntry {
+    pub size: u64,
+    pub kind: u32,
+    pub name_len: u32,
+    pub name: [u8; 64],
+}
+
+impl FsDirEntry {
+    pub const fn empty() -> Self {
+        Self {
+            size: 0,
+            kind: FS_KIND_FILE,
+            name_len: 0,
+            name: [0u8; 64],
+        }
+    }
+
+    pub fn name_str(&self) -> &str {
+        let len = (self.name_len as usize).min(self.name.len());
+        core::str::from_utf8(&self.name[..len]).unwrap_or("")
+    }
+
+    pub const fn is_dir(&self) -> bool {
+        self.kind == FS_KIND_DIR
+    }
 }
 
 #[repr(u32)]
@@ -176,6 +217,15 @@ pub enum InputEvent {
     Quit,
 }
 
+const _: () = assert!(size_of::<FbInfo>() == 16);
+const _: () = assert!(align_of::<FbInfo>() == 4);
+const _: () = assert!(size_of::<DamageRect>() == 16);
+const _: () = assert!(align_of::<DamageRect>() == 4);
+const _: () = assert!(size_of::<InputEvent>() == 24);
+const _: () = assert!(align_of::<InputEvent>() == 8);
+const _: () = assert!(size_of::<FsDirEntry>() == 80);
+const _: () = assert!(align_of::<FsDirEntry>() == 8);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,11 +277,39 @@ mod tests {
     }
 
     #[test]
-    fn abi_constants_match_ferrum_v0_1() {
+    fn abi_constants_and_fs_entry_match_ferrum_v0_3() {
+        assert_eq!(SYS_READ, 0);
         assert_eq!(SYS_WRITE, 1);
+        assert_eq!(SYS_OPEN, 2);
+        assert_eq!(SYS_CLOSE, 3);
+        assert_eq!(SYS_MMAP, 9);
+        assert_eq!(SYS_MUNMAP, 11);
+        assert_eq!(SYS_YIELD, 24);
         assert_eq!(SYS_EXIT, 60);
+        assert_eq!(SYS_TICKS, 228);
+        assert_eq!(SYS_FB_INFO, 256);
+        assert_eq!(SYS_FB_PRESENT, 257);
+        assert_eq!(SYS_POLL_EVENT, 258);
+        assert_eq!(SYS_POWEROFF, 259);
+        assert_eq!(SYS_READDIR, 260);
+        assert_eq!(size_of::<FsDirEntry>(), 80);
+        assert_eq!(align_of::<FsDirEntry>(), 8);
+        assert_eq!(size_of::<InputEvent>(), 24);
         assert!(USER_CODE_BASE < USER_STACK_BASE);
         assert!(USER_STACK_BASE < USER_ADDR_LIMIT);
+    }
+
+    #[test]
+    fn fs_dir_entry_helpers() {
+        let mut entry = FsDirEntry::empty();
+        let name = b"welcome.txt";
+        entry.name[..name.len()].copy_from_slice(name);
+        entry.name_len = name.len() as u32;
+        entry.size = 42;
+        assert_eq!(entry.name_str(), "welcome.txt");
+        assert!(!entry.is_dir());
+        entry.kind = FS_KIND_DIR;
+        assert!(entry.is_dir());
     }
 
     #[test]
@@ -244,4 +322,3 @@ mod tests {
         assert!(!PointerButtons::LEFT.contains(PointerButtons::RIGHT));
     }
 }
-
