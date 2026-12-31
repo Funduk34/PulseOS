@@ -210,14 +210,25 @@ impl<'a> Surface<'a> {
             self.fill_rect(rect, color);
             return;
         }
-        for row in 0..rect.height {
+        for row in 0..r {
             let inset = rounded_corner_inset(row, rect.height, r);
             let span_w = rect.width.saturating_sub(inset.saturating_mul(2));
             if span_w > 0 {
                 let x = rect.x.saturating_add(inset as i32);
-                let y = rect.y.saturating_add(row as i32);
-                self.fill_rect(Rect::new(x, y, span_w, 1), color);
+                self.fill_rect(Rect::new(x, rect.y.saturating_add(row as i32), span_w, 1), color);
+                let bottom_row = rect.height - 1 - row;
+                self.fill_rect(
+                    Rect::new(x, rect.y.saturating_add(bottom_row as i32), span_w, 1),
+                    color,
+                );
             }
+        }
+        let mid_h = rect.height.saturating_sub(r.saturating_mul(2));
+        if mid_h > 0 {
+            self.fill_rect(
+                Rect::new(rect.x, rect.y.saturating_add(r as i32), rect.width, mid_h),
+                color,
+            );
         }
     }
 
@@ -390,14 +401,43 @@ impl<'a> Surface<'a> {
     pub fn draw_char(&mut self, x: i32, y: i32, ch: char, color: Color, scale: u32) -> u32 {
         let scale = scale.max(1);
         let advance = GLYPH_WIDTH.saturating_mul(scale);
-        if color.a() == 0 {
+        let alpha = color.a();
+        if alpha == 0 {
             return advance;
         }
         let glyph_rect = Rect::new(x, y, advance, GLYPH_HEIGHT.saturating_mul(scale));
-        if !glyph_rect.intersects(self.clip) {
+        let clipped = glyph_rect.intersect(self.clip);
+        if clipped.is_empty() {
             return advance;
         }
         let bitmap = glyph(ch);
+        if scale == 1 {
+            let col_start = (clipped.x - x) as u32;
+            let col_end = col_start + clipped.width;
+            let row_start = (clipped.y - y) as usize;
+            let row_end = row_start + clipped.height as usize;
+            let raw = color.raw();
+
+            for (row_idx, &bits) in bitmap.iter().enumerate().take(row_end).skip(row_start) {
+                if bits == 0 {
+                    continue;
+                }
+                let py = (y + row_idx as i32) as usize;
+                let dst_row = py * self.stride_pixels;
+                for col_idx in col_start..col_end {
+                    if (bits & (0x80u8 >> col_idx)) != 0 {
+                        let px = (x + col_idx as i32) as usize;
+                        if alpha == 255 {
+                            self.pixels[dst_row + px] = raw;
+                        } else {
+                            let dst = Color::from_raw(self.pixels[dst_row + px]);
+                            self.pixels[dst_row + px] = color.blend_over(dst).raw();
+                        }
+                    }
+                }
+            }
+            return advance;
+        }
         for (row_idx, &bits) in bitmap.iter().enumerate() {
             if bits == 0 {
                 continue;
@@ -406,11 +446,7 @@ impl<'a> Surface<'a> {
             for col_idx in 0..GLYPH_WIDTH {
                 if (bits & (0x80u8 >> col_idx)) != 0 {
                     let px = x.saturating_add(col_idx.saturating_mul(scale) as i32);
-                    if scale == 1 {
-                        self.blend_pixel(px, py, color);
-                    } else {
-                        self.fill_rect(Rect::new(px, py, scale, scale), color);
-                    }
+                    self.fill_rect(Rect::new(px, py, scale, scale), color);
                 }
             }
         }

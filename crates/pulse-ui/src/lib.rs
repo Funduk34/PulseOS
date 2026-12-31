@@ -176,4 +176,15 @@ mod tests {
         desktop.render_dirty(&mut surface, &dirty);
         assert!(buf.iter().any(|&px| px != 0));
     }
+
+    #[test]
+    fn pointer_move_uses_targeted_invalidation() {
+        let mut desktop = Desktop::new(1024, 640);
+        let mut dirty = DirtyRegions::<32>::with_size(1024, 640);
+        let sysinfo = desktop.window_rect(2).expect("window 2");
+        desktop.handle_event(InputEvent::PointerMove { x: 10, y: 500 }, &mut dirty);
+        let area = dirty.total_area();
+        assert!(area > 0);
+        assert!(area < sysinfo.area() / 8);
+    }
 }

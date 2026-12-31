@@ -13,6 +13,14 @@ const PANEL_CHIP_WIDTH: u32 = 128;
 const PANEL_CHIP_HEIGHT: u32 = 22;
 const PANEL_CHIP_GAP: i32 = 8;
 const PANEL_CHIP_START_X: i32 = 152;
+const PANEL_STATUS_WIDTH: u32 = 180;
+const SYSINFO_FIRST_ROW_OFFSET: i32 = 42;
+const SYSINFO_ROW_STEP: i32 = 20;
+const SYSINFO_ROW_HEIGHT: u32 = 12;
+const SYSINFO_ROW_POINTER: usize = 1;
+const SYSINFO_ROW_LAST_KEY: usize = 3;
+const SYSINFO_ROW_CLICKS: usize = 5;
+const SYSINFO_ROW_UPTIME: usize = 6;
 const KEY_BUF_LEN: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,8 +160,8 @@ impl Desktop {
             return;
         }
         self.uptime_secs = secs;
-        dirty.add(self.panel_rect());
-        self.invalidate_window_kind(WindowKind::SystemInfo, dirty);
+        dirty.add(self.panel_status_rect());
+        self.invalidate_sysinfo_row(SYSINFO_ROW_UPTIME, dirty);
     }
 
     pub fn invalidate_all<const N: usize>(&self, dirty: &mut DirtyRegions<N>) {
@@ -215,13 +223,39 @@ impl Desktop {
         }
         surface.set_clip(clip);
 
-        surface.fill_gradient_v(surface.bounds(), self.theme.bg_top, self.theme.bg_bottom);
-        if self.show_grid {
-            self.draw_grid(surface, clip);
+        if rect_contains(self.panel_rect(), clip) {
+            self.draw_panel(surface);
+            if cursor_rect(self.pointer_x, self.pointer_y).intersects(clip) {
+                draw_cursor(surface, self.pointer_x, self.pointer_y, self.left_down, &self.theme);
+            }
+            return;
         }
 
-        for i in 0..self.window_count {
+        let mut start_order = 0usize;
+        let mut occluded = false;
+        let mut i = self.window_count;
+        while i > 0 {
+            i -= 1;
             let idx = self.z_order[i];
+            if let Some(win) = self.windows[idx].as_ref()
+                && win.visible
+                && window_opaque_covers(win.rect, clip)
+            {
+                start_order = i;
+                occluded = true;
+                break;
+            }
+        }
+
+        if !occluded {
+            surface.fill_gradient_v(surface.bounds(), self.theme.bg_top, self.theme.bg_bottom);
+            if self.show_grid {
+                self.draw_grid(surface, clip);
+            }
+        }
+
+        for order in start_order..self.window_count {
+            let idx = self.z_order[order];
             if let Some(win) = self.windows[idx].as_ref()
                 && win.visible
                 && win.paint_bounds().intersects(clip)
@@ -266,23 +300,31 @@ impl Desktop {
         Rect::new(0, 0, self.width, PANEL_HEIGHT)
     }
 
+    const fn panel_status_rect(&self) -> Rect {
+        let w = if self.width < PANEL_STATUS_WIDTH {
+            self.width
+        } else {
+            PANEL_STATUS_WIDTH
+        };
+        Rect::new((self.width - w) as i32, 0, w, PANEL_HEIGHT)
+    }
+
     fn panel_chip_rect(&self, order_idx: usize) -> Rect {
         let x = PANEL_CHIP_START_X + order_idx as i32 * (PANEL_CHIP_WIDTH as i32 + PANEL_CHIP_GAP);
         let y = ((PANEL_HEIGHT - PANEL_CHIP_HEIGHT) / 2) as i32;
         Rect::new(x, y, PANEL_CHIP_WIDTH, PANEL_CHIP_HEIGHT)
     }
 
-    fn invalidate_window_kind<const N: usize>(
-        &self,
-        kind: WindowKind,
-        dirty: &mut DirtyRegions<N>,
-    ) {
+    fn invalidate_sysinfo_row<const N: usize>(&self, row: usize, dirty: &mut DirtyRegions<N>) {
         for idx in 0..self.window_count {
             if let Some(win) = self.windows[idx].as_ref()
                 && win.visible
-                && win.kind == kind
+                && win.kind == WindowKind::SystemInfo
             {
-                dirty.add(win.paint_bounds());
+                let content = win.content_rect();
+                let y = content.y + SYSINFO_FIRST_ROW_OFFSET + row as i32 * SYSINFO_ROW_STEP - 2;
+                let w = content.width.saturating_sub(40);
+                dirty.add(Rect::new(content.x + 20, y, w, SYSINFO_ROW_HEIGHT));
             }
         }
     }
@@ -334,7 +376,7 @@ impl Desktop {
             self.pointer_x = clamped_x;
             self.pointer_y = clamped_y;
             dirty.add(cursor_rect(self.pointer_x, self.pointer_y));
-            self.invalidate_window_kind(WindowKind::SystemInfo, dirty);
+            self.invalidate_sysinfo_row(SYSINFO_ROW_POINTER, dirty);
         }
 
         if let Some(drag) = self.drag
@@ -420,8 +462,8 @@ impl Desktop {
                         );
                         if welcome_counter_btn(content).contains(x, y) {
                             self.counter = self.counter.saturating_add(1);
-                            dirty.add(bounds);
-                            self.invalidate_window_kind(WindowKind::SystemInfo, dirty);
+                            dirty.add(welcome_counter_btn(content));
+                            self.invalidate_sysinfo_row(SYSINFO_ROW_CLICKS, dirty);
                         } else if welcome_grid_btn(content).contains(x, y) {
                             self.show_grid = !self.show_grid;
                             self.invalidate_all(dirty);
@@ -480,7 +522,7 @@ impl Desktop {
         } else {
             let _ = write!(self.last_key, "{code:?}");
         }
-        self.invalidate_window_kind(WindowKind::SystemInfo, dirty);
+        self.invalidate_sysinfo_row(SYSINFO_ROW_LAST_KEY, dirty);
         DesktopAction::None
     }
 
@@ -779,4 +821,37 @@ const fn welcome_counter_btn(content: Rect) -> Rect {
 
 const fn welcome_grid_btn(content: Rect) -> Rect {
     Rect::new(content.x + 184, content.y + 112, 132, 30)
+}
+
+const fn rect_contains(outer: Rect, inner: Rect) -> bool {
+    if outer.is_empty() || inner.is_empty() {
+        return false;
+    }
+    inner.x as i64 >= outer.x as i64
+        && inner.y as i64 >= outer.y as i64
+        && inner.right() <= outer.right()
+        && inner.bottom() <= outer.bottom()
+}
+
+const fn window_opaque_covers(win_rect: Rect, clip: Rect) -> bool {
+    let r = WINDOW_RADIUS;
+    if win_rect.width <= r * 2 || win_rect.height <= r * 2 {
+        return false;
+    }
+    let horiz = Rect::new(
+        win_rect.x,
+        win_rect.y.saturating_add(r as i32),
+        win_rect.width,
+        win_rect.height - r * 2,
+    );
+    if rect_contains(horiz, clip) {
+        return true;
+    }
+    let vert = Rect::new(
+        win_rect.x.saturating_add(r as i32),
+        win_rect.y,
+        win_rect.width - r * 2,
+        win_rect.height,
+    );
+    rect_contains(vert, clip)
 }
