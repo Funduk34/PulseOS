@@ -171,23 +171,33 @@ fn run_build(release: bool) -> Result<(), String> {
 }
 
 fn resolve_kernel_bin(kernel_dir: &Path, release: bool) -> Option<PathBuf> {
-    if release {
-        let rel_path = kernel_dir
-            .join("target")
-            .join(USER_TARGET)
-            .join("release")
-            .join("kernel");
-        if rel_path.is_file() {
-            return Some(rel_path);
-        }
-    }
+    let rel_path = kernel_dir
+        .join("target")
+        .join(USER_TARGET)
+        .join("release")
+        .join("kernel");
     let dbg_path = kernel_dir
         .join("target")
         .join(USER_TARGET)
         .join("debug")
         .join("kernel");
+
+    if release && rel_path.is_file() {
+        if dbg_path.is_file()
+            && let (Ok(rel_meta), Ok(dbg_meta)) = (fs::metadata(&rel_path), fs::metadata(&dbg_path))
+            && let (Ok(rel_time), Ok(dbg_time)) = (rel_meta.modified(), dbg_meta.modified())
+            && dbg_time > rel_time
+        {
+            println!("note: ferrum-kernel release binary is older than debug, using newer debug");
+            return Some(dbg_path);
+        }
+        return Some(rel_path);
+    }
+
     if dbg_path.is_file() {
         Some(dbg_path)
+    } else if rel_path.is_file() {
+        Some(rel_path)
     } else {
         None
     }

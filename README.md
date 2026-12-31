@@ -5,7 +5,7 @@
 <p><strong>Userspace <code>x86_64</code> operating system and graphical desktop written in pure <code>no_std</code> Rust</strong></p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.1.0-e05a33?style=flat-square" alt="version v0.1.0">
+  <img src="https://img.shields.io/badge/version-v0.2.0-e05a33?style=flat-square" alt="version v0.2.0">
   <img src="https://img.shields.io/badge/arch-x86__64-12151c?style=flat-square" alt="arch x86_64">
   <img src="https://img.shields.io/badge/rust-edition%202024%20%7C%20no__std-dea584?style=flat-square&logo=rust&logoColor=12151c" alt="rust edition 2024 no_std">
   <img src="https://img.shields.io/badge/kernel-ferrum%20v0.2.0-2563eb?style=flat-square" alt="kernel ferrum v0.2.0">
@@ -64,12 +64,12 @@ flowchart TB
 | Path | Role |
 | :--- | :--- |
 | `crates/pulse-abi` | `#[repr(C)]` ABI contract: `FbInfo`, `DamageRect`, `PixelFormat`, `InputEvent`, `KeyCode`, `Modifiers`, `PointerButtons`, and syscall numbers |
-| `crates/pulse-gfx` | `no_std` software renderer: `XRGB8888` `Surface` with explicit `stride`, clipping, Porter-Duff alpha blending, rounded rects, Bresenham lines, 8x8 ASCII font, and stack-backed `DirtyRegions` |
-| `crates/pulse-ui` | Desktop environment: gradient wallpaper, toggleable grid, top panel with window chips, `12x18` software cursor, focus/z-order, drag clamping, and interactive windows |
+| `crates/pulse-gfx` | `no_std` software renderer: `XRGB8888` `Surface` with explicit `stride`, clipping, Porter-Duff alpha blending, single-span rounded rects, fast `scale=1` 8x8 ASCII font, Bresenham lines, and stack-backed `DirtyRegions` |
+| `crates/pulse-ui` | Desktop environment: gradient wallpaper, toggleable grid, top panel with window chips, `12x18` software cursor, targeted row invalidation, occlusion culling, `RuntimeMode`, focus/z-order, and draggable windows |
 | `crates/pulse-rt` | Ring 3 runtime with Intel-syntax `syscall0`..`syscall3` wrappers, chunked `SYS_WRITE` logging, `DebugConsole`, and `fb_info`/`fb_present`/`poll_event` helpers |
-| `apps/desktop` | `x86_64-unknown-none` `ET_EXEC` `ELF64` binary linked at `0x00400000` with strict `W^X` segments |
+| `apps/desktop` | `x86_64-unknown-none` `ET_EXEC` `ELF64` binary linked at `0x00400000` with strict `W^X` segments (`56.2 KiB` in release) |
 | `sim/pulse-sim` | Native Windows preview window using minimal Win32 FFI (`user32`, `gdi32`, `kernel32`) and top-down `SetDIBitsToDevice` |
-| `xtask` | Workspace orchestration: host tests (22), cross-target build, strict `ELF64` `W^X` validator, and ESP staging |
+| `xtask` | Workspace orchestration: host tests (24), cross-target build, strict `ELF64` `W^X` validator, ESP staging, and QEMU launcher |
 
 ---
 
@@ -77,37 +77,31 @@ flowchart TB
 
 Prerequisites: Rust stable (`edition 2024`), `x86_64-unknown-none` target, sibling `ferrum-kernel v0.2.0` at `../ferrum-kernel` (override with `FERRUM_KERNEL_DIR`), and QEMU + OVMF for bare-metal boot.
 
-Run all checks, unit tests, and `ELF64` validation:
+Boot PulseOS live in Ring 3 on `ferrum-kernel v0.2.0` in QEMU (optimized release build):
 
 ```powershell
-cargo xtask check
+cargo xtask run --release
 ```
 
 Launch the native Windows preview (no QEMU required):
 
 ```powershell
-cargo xtask sim
+cargo xtask sim --release
 ```
 
-Build and stage `desktop` alongside `ferrum-kernel` into `target/esp`:
+Run all tests, cross-target builds, and `ELF64` validation:
 
 ```powershell
-cargo xtask stage
-```
-
-Boot PulseOS live in Ring 3 on `ferrum-kernel v0.2.0` in QEMU:
-
-```powershell
-cd ..\ferrum-kernel
-cargo xtask run --module "..\PulseOS\target\x86_64-unknown-none\debug\desktop"
+cargo xtask check --release
 ```
 
 | Command | Action |
 | :--- | :--- |
-| `cargo xtask check` | Runs all 22 host unit tests, builds target crates, validates `desktop` `ELF64`, checks `pulse-sim` and `ferrum-kernel` path |
-| `cargo xtask build` | Builds all `x86_64-unknown-none` crates, validates `desktop` `ELF64`, and builds `pulse-sim` |
-| `cargo xtask stage` | Stages `limine.conf`, validated `boot/desktop`, and prebuilt `boot/kernel` + `BOOTX64.EFI` into `target/esp` |
-| `cargo xtask sim` | Opens the `1024x640` live Win32 preview (`--smoke` exits after initial frames) |
+| `cargo xtask run [--release]` | Stages `target/esp` with validated `desktop` and launches QEMU (`-M q35 -m 256M -cpu max -serial stdio`) |
+| `cargo xtask stage [--release]` | Stages `limine.conf`, validated `boot/desktop`, and prebuilt `boot/kernel` + `BOOTX64.EFI` into `target/esp` |
+| `cargo xtask check [--release]` | Runs all 24 host unit tests, builds target crates, validates `desktop` `ELF64`, checks `pulse-sim` and `ferrum-kernel` path |
+| `cargo xtask build [--release]` | Builds all `x86_64-unknown-none` crates, validates `desktop` `ELF64`, and builds `pulse-sim` |
+| `cargo xtask sim [--release]` | Opens the `1024x640` live Win32 preview (`--smoke` exits after initial frames) |
 
 ---
 
@@ -123,19 +117,19 @@ cargo xtask run --module "..\PulseOS\target\x86_64-unknown-none\debug\desktop"
 | `R` | Force full redraw |
 | `Esc` | Quit |
 
-Inside QEMU, click the window to grab the mouse and press `Ctrl+Alt+G` to release it.
+Inside QEMU, click the window to grab the PS/2 mouse and press `Ctrl+Alt+G` to release it.
 
 ---
 
-## Desktop ELF64 Layout
+## Desktop ELF64 Layout (`v0.2.0`)
 
-Built with `apps/desktop/linker.ld` (`ENTRY(_start)`, base `0x00400000`, `4 KiB` aligned, strict `W^X`):
+Built with `apps/desktop/linker.ld` (`ENTRY(_start)`, base `0x00400000`, `4 KiB` aligned, strict `W^X`, release thin-LTO profile — `57,512` bytes on disk vs `1,113,848` bytes in debug):
 
 | Segment | Virtual Address | File Offset | File Size | Memory Size | Flags |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `load[0]` (`.text`) | `0x00400000` | `0x001000` | `0x00f4df` | `0x00f4df` | `R-X` |
-| `load[1]` (`.rodata`) | `0x00410000` | `0x011000` | `0x003187` | `0x003187` | `R--` |
-| `load[2]` (`.data`, `.got`, `.bss`) | `0x00414000` | `0x015000` | `0x000080` | `0x3e8080` | `RW-` |
+| `load[0]` (`.text`) | `0x00400000` | `0x001000` | `0x008cd5` | `0x008cd5` | `R-X` |
+| `load[1]` (`.rodata`) | `0x00409000` | `0x00a000` | `0x001098` | `0x001098` | `R--` |
+| `load[2]` (`.data`, `.got`, `.bss`) | `0x0040b000` | `0x00c000` | `0x000048` | `0x3e8048` | `RW-` |
 
 ---
 
@@ -199,5 +193,5 @@ PulseOS/
 ---
 
 <div align="center">
-  <sub><strong>PulseOS</strong> · <code>x86_64</code> · powered by <code>ferrum-kernel</code></sub>
+  <sub><strong>PulseOS</strong> · <code>v0.2.0</code> · <code>x86_64</code> · powered by <code>ferrum-kernel</code></sub>
 </div>
