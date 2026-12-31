@@ -11,10 +11,10 @@ const USER_TARGET: &str = "x86_64-unknown-none";
 const QEMU_DEFAULT_PATH: &str = r"C:\Program Files\qemu\qemu-system-x86_64.exe";
 const OVMF_DEFAULT_PATH: &str = r"C:\Program Files\qemu\share\edk2-x86_64-code.fd";
 
-const WELCOME_TXT: &[u8] = b"Welcome to PulseOS v0.3.0\n\nRunning in Ring 3 on ferrum-kernel v0.3.0.\nBackbuffer allocated dynamically via SYS_MMAP.\nRoot filesystem mounted from ustar initrd.\n\nTry the Terminal window or click files here.\n";
-const ABOUT_TXT: &[u8] = b"PulseOS v0.3.0\nArch   : x86_64 (no_std, zero external crates)\nKernel : ferrum-kernel v0.3.0 (PAT WC, mmap, VFS)\nDisplay: XRGB8888 software compositor + dirty rects\nInput  : PS/2 keyboard IRQ1 + wheel mouse IRQ12\n";
-const ROADMAP_TXT: &[u8] = b"PulseOS Roadmap\n\n[x] v0.1 - pulse-abi, pulse-gfx, pulse-ui, ELF64\n[x] v0.2 - targeted redraw, culling, release LTO\n[x] v0.3 - mmap backbuffer, initrd VFS, Files, Terminal\n[ ] v0.4 - crisp 8x16 font, window resize & minimize\n[ ] v0.5 - multi-process apps, spawn/wait, IPC/shm\n";
-const SHORTCUTS_TXT: &[u8] = b"Shortcuts\n\nF1    : Welcome\nF2    : System Info\nF3    : Files\nF4    : Terminal\nTab   : Cycle focus\nR     : Full redraw\nWheel : Scroll Files / Terminal\nEsc   : Exit\n";
+const WELCOME_TXT: &[u8] = b"Welcome to PulseOS v0.4.0\n\nRunning in Ring 3 on ferrum-kernel v0.3.0.\nBackbuffer and wallpaper cached via SYS_MMAP.\nRoot filesystem mounted from ustar initrd.\n\nTry Settings, Notes, Files, and Terminal.\n";
+const ABOUT_TXT: &[u8] = b"PulseOS v0.4.0\nArch   : x86_64 (no_std, zero external crates)\nKernel : ferrum-kernel v0.3.0 (PAT WC, mmap, VFS)\nDisplay: XRGB8888 compositor + 8x16 font + themes\nInput  : PS/2 keyboard IRQ1 + wheel mouse IRQ12\n";
+const ROADMAP_TXT: &[u8] = b"PulseOS Roadmap\n\n[x] v0.1 - pulse-abi, pulse-gfx, pulse-ui, ELF64\n[x] v0.2 - targeted redraw, culling, release LTO\n[x] v0.3 - mmap backbuffer, initrd VFS, Files, Terminal\n[x] v0.4 - 8x16 font, resize/max/min, themes, Notes\n[ ] v0.5 - multi-process apps, spawn/wait, crash demo\n[ ] v0.6 - IPC/shm compositor, writable RAMFS\n";
+const SHORTCUTS_TXT: &[u8] = b"Shortcuts\n\nF1-F4   : Welcome, SysInfo, Files, Terminal\nDblClk  : Maximize / restore window\nUp/Down : Terminal command history\nTab     : Complete cmd/file or cycle focus\nCtrl+L  : Clear terminal\nWheel   : Scroll Files / Terminal\nEsc     : Exit\n";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();

@@ -9,7 +9,7 @@ use pulse_gfx::{DirtyRegions, Surface};
 use pulse_rt::{DebugConsole, PROT_READ, PROT_WRITE};
 use pulse_ui::{Desktop, DesktopAction, FsDirEntry, FsProvider, RuntimeMode};
 
-const KERNEL_HZ: u64 = 100;
+const MS_PER_TICK: u64 = 10;
 
 struct KernelFs;
 
@@ -47,7 +47,7 @@ impl FsProvider for KernelFs {
 #[unsafe(link_section = ".text._start")]
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    pulse_rt::write_str("pulse desktop v0.3 starting\n");
+    pulse_rt::write_str("pulse desktop v0.4 starting\n");
 
     let info = match pulse_rt::fb_info() {
         Some(fb) => fb,
@@ -84,6 +84,9 @@ pub extern "C" fn _start() -> ! {
     };
     let pixels = unsafe { slice::from_raw_parts_mut(buf_ptr as *mut u32, pixel_count) };
 
+    let bg_ptr = pulse_rt::mmap(buf_bytes, PROT_READ | PROT_WRITE);
+    let mut bg_pixels = bg_ptr.map(|ptr| unsafe { slice::from_raw_parts_mut(ptr as *mut u32, pixel_count) });
+
     let fs = KernelFs;
     let mut desktop = Desktop::with_mode(width, height, RuntimeMode::Ring3Kernel);
     desktop.load_fs(&fs);
@@ -93,11 +96,17 @@ pub extern "C" fn _start() -> ! {
     let start_ticks = pulse_rt::ticks();
 
     loop {
+        let now_ms = pulse_rt::ticks().saturating_sub(start_ticks).saturating_mul(MS_PER_TICK);
+        desktop.set_time_ms(now_ms, &mut dirty);
+
         while let Some(event) = pulse_rt::poll_event() {
             match desktop.handle_event_with_fs(event, &mut dirty, &fs) {
                 DesktopAction::None => {}
                 DesktopAction::Quit => {
                     pulse_rt::write_str("pulse desktop exit\n");
+                    if let Some(ptr) = bg_ptr {
+                        let _ = pulse_rt::munmap(ptr, buf_bytes);
+                    }
                     let _ = pulse_rt::munmap(buf_ptr, buf_bytes);
                     pulse_rt::exit(0);
                 }
@@ -108,12 +117,16 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        let uptime_secs = pulse_rt::ticks().saturating_sub(start_ticks) / KERNEL_HZ;
-        desktop.set_uptime_secs(uptime_secs, &mut dirty);
+        if desktop.take_bg_dirty()
+            && let Some(bg) = bg_pixels.as_deref_mut()
+        {
+            desktop.rebuild_wallpaper(bg);
+        }
 
         if !dirty.is_empty() {
             if let Some(mut surface) = Surface::new(pixels, width, height, stride) {
-                desktop.render_dirty(&mut surface, &dirty);
+                let bg_ref = bg_pixels.as_deref();
+                desktop.render_dirty_with_bg(&mut surface, &dirty, bg_ref);
             }
             for &region in dirty.as_slice() {
                 let _ = pulse_rt::fb_present(pixels, stride, region);

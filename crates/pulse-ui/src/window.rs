@@ -1,7 +1,9 @@
 use pulse_gfx::Rect;
 
 pub const TITLE_BAR_HEIGHT: u32 = 28;
-pub const CLOSE_BTN_SIZE: u32 = 16;
+pub const WIN_BTN_SIZE: u32 = 16;
+pub const WIN_BTN_GAP: i32 = 4;
+pub const RESIZE_GRIP_SIZE: u32 = 14;
 pub const WINDOW_RADIUS: u32 = 8;
 pub const SHADOW_OFFSET_X: i32 = 0;
 pub const SHADOW_OFFSET_Y: i32 = 6;
@@ -12,12 +14,17 @@ pub enum WindowKind {
     SystemInfo,
     Files,
     Terminal,
+    Settings,
+    Notes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowHit {
     None,
+    MinimizeButton,
+    MaximizeButton,
     CloseButton,
+    ResizeGrip,
     TitleBar,
     Body,
 }
@@ -28,7 +35,11 @@ pub struct Window {
     pub title: &'static str,
     pub chip_title: &'static str,
     pub rect: Rect,
+    pub saved_rect: Rect,
+    pub min_width: u32,
+    pub min_height: u32,
     pub visible: bool,
+    pub maximized: bool,
     pub kind: WindowKind,
 }
 
@@ -38,6 +49,9 @@ impl Window {
         title: &'static str,
         chip_title: &'static str,
         rect: Rect,
+        min_width: u32,
+        min_height: u32,
+        visible: bool,
         kind: WindowKind,
     ) -> Self {
         Self {
@@ -45,7 +59,11 @@ impl Window {
             title,
             chip_title,
             rect,
-            visible: true,
+            saved_rect: rect,
+            min_width,
+            min_height,
+            visible,
+            maximized: false,
             kind,
         }
     }
@@ -59,12 +77,46 @@ impl Window {
             .rect
             .x
             .saturating_add(self.rect.width as i32)
-            .saturating_sub(CLOSE_BTN_SIZE as i32 + 8);
+            .saturating_sub(WIN_BTN_SIZE as i32 + 8);
         let y = self
             .rect
             .y
-            .saturating_add(((TITLE_BAR_HEIGHT - CLOSE_BTN_SIZE) / 2) as i32);
-        Rect::new(x, y, CLOSE_BTN_SIZE, CLOSE_BTN_SIZE)
+            .saturating_add(((TITLE_BAR_HEIGHT - WIN_BTN_SIZE) / 2) as i32);
+        Rect::new(x, y, WIN_BTN_SIZE, WIN_BTN_SIZE)
+    }
+
+    pub const fn maximize_button_rect(&self) -> Rect {
+        let close = self.close_button_rect();
+        Rect::new(
+            close.x.saturating_sub(WIN_BTN_SIZE as i32 + WIN_BTN_GAP),
+            close.y,
+            WIN_BTN_SIZE,
+            WIN_BTN_SIZE,
+        )
+    }
+
+    pub const fn minimize_button_rect(&self) -> Rect {
+        let max_btn = self.maximize_button_rect();
+        Rect::new(
+            max_btn.x.saturating_sub(WIN_BTN_SIZE as i32 + WIN_BTN_GAP),
+            max_btn.y,
+            WIN_BTN_SIZE,
+            WIN_BTN_SIZE,
+        )
+    }
+
+    pub const fn resize_grip_rect(&self) -> Rect {
+        let x = self
+            .rect
+            .x
+            .saturating_add(self.rect.width as i32)
+            .saturating_sub(RESIZE_GRIP_SIZE as i32);
+        let y = self
+            .rect
+            .y
+            .saturating_add(self.rect.height as i32)
+            .saturating_sub(RESIZE_GRIP_SIZE as i32);
+        Rect::new(x, y, RESIZE_GRIP_SIZE, RESIZE_GRIP_SIZE)
     }
 
     pub const fn content_rect(&self) -> Rect {
@@ -79,7 +131,11 @@ impl Window {
     }
 
     pub const fn shadow_rect(&self) -> Rect {
-        self.rect.offset(SHADOW_OFFSET_X, SHADOW_OFFSET_Y)
+        if self.maximized {
+            self.rect
+        } else {
+            self.rect.offset(SHADOW_OFFSET_X, SHADOW_OFFSET_Y)
+        }
     }
 
     pub const fn paint_bounds(&self) -> Rect {
@@ -93,8 +149,17 @@ impl Window {
         if self.close_button_rect().contains(x, y) {
             return WindowHit::CloseButton;
         }
+        if self.maximize_button_rect().contains(x, y) {
+            return WindowHit::MaximizeButton;
+        }
+        if self.minimize_button_rect().contains(x, y) {
+            return WindowHit::MinimizeButton;
+        }
         if self.title_bar_rect().contains(x, y) {
             return WindowHit::TitleBar;
+        }
+        if !self.maximized && self.resize_grip_rect().contains(x, y) {
+            return WindowHit::ResizeGrip;
         }
         WindowHit::Body
     }

@@ -1,24 +1,27 @@
 use core::fmt::{self, Write};
 
-use pulse_abi::{FsDirEntry, InputEvent, KeyCode, PointerButtons};
-use pulse_gfx::{Color, DirtyRegions, Rect, Surface};
+use pulse_abi::{FsDirEntry, InputEvent, KeyCode, Modifiers, PointerButtons};
+use pulse_gfx::{Color, DirtyRegions, FontKind, Rect, Surface};
 
 use crate::cursor::{cursor_rect, draw_cursor};
 use crate::fs::{FsProvider, NullFs};
-use crate::theme::{PULSE_DARK, Theme};
+use crate::theme::{Theme, ThemeKind};
 use crate::window::{TITLE_BAR_HEIGHT, WINDOW_RADIUS, Window, WindowHit, WindowKind};
 
 pub const PANEL_HEIGHT: u32 = 34;
-pub const MAX_WINDOWS: usize = 4;
+pub const MAX_WINDOWS: usize = 6;
 
-const PANEL_CHIP_WIDTH: u32 = 104;
+const PANEL_CHIP_WIDTH: u32 = 90;
 const PANEL_CHIP_HEIGHT: u32 = 22;
-const PANEL_CHIP_GAP: i32 = 6;
-const PANEL_CHIP_START_X: i32 = 148;
-const PANEL_POWER_WIDTH: u32 = 62;
+const PANEL_CHIP_GAP: i32 = 5;
+const PANEL_CHIP_START_X: i32 = 144;
+const PANEL_POWER_WIDTH: u32 = 60;
 const PANEL_POWER_HEIGHT: u32 = 22;
 const PANEL_POWER_MARGIN: i32 = 12;
 const PANEL_STATUS_WIDTH: u32 = 210;
+
+const DOUBLE_CLICK_MS: u64 = 450;
+const DOUBLE_CLICK_DIST: i32 = 6;
 
 const SYSINFO_FIRST_ROW_OFFSET: i32 = 38;
 const SYSINFO_ROW_STEP: i32 = 18;
@@ -32,12 +35,31 @@ const KEY_BUF_LEN: usize = 24;
 const MAX_DIR_ENTRIES: usize = 24;
 const MAX_FILE_BYTES: usize = 2048;
 const PATH_BUF_LEN: usize = 96;
-const FILE_ROW_HEIGHT: u32 = 18;
+const FILE_ROW_HEIGHT: u32 = 20;
 const FILE_HEADER_HEIGHT: u32 = 32;
-const TERM_LINES: usize = 40;
-const TERM_LINE_LEN: usize = 64;
-const TERM_INPUT_LEN: usize = 56;
-const TERM_LINE_HEIGHT: u32 = 12;
+
+const TERM_LINES: usize = 48;
+const TERM_LINE_LEN: usize = 68;
+const TERM_INPUT_LEN: usize = 60;
+const TERM_HISTORY: usize = 8;
+
+const NOTES_LINES: usize = 16;
+const NOTES_LINE_LEN: usize = 48;
+
+const BUILTIN_CMDS: [&str; 12] = [
+    "about",
+    "cat ",
+    "clear",
+    "exit",
+    "font ",
+    "grid",
+    "help",
+    "ls",
+    "notes",
+    "poweroff",
+    "settings",
+    "theme ",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopAction {
@@ -62,10 +84,23 @@ impl RuntimeMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragKind {
+    Move { offset_x: i32, offset_y: i32 },
+    Resize { start_x: i32, start_y: i32, start_w: u32, start_h: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DragState {
     win_idx: usize,
-    offset_x: i32,
-    offset_y: i32,
+    kind: DragKind,
+}
+
+#[derive(Clone, Copy)]
+struct LastClick {
+    win_idx: usize,
+    time_ms: u64,
+    x: i32,
+    y: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -95,16 +130,37 @@ impl<const N: usize> StackBuf<N> {
         self.len = 0;
     }
 
+    fn insert_ascii(&mut self, pos: usize, byte: u8) -> bool {
+        if self.len >= N || pos > self.len {
+            return false;
+        }
+        let mut i = self.len;
+        while i > pos {
+            self.data[i] = self.data[i - 1];
+            i -= 1;
+        }
+        self.data[pos] = byte;
+        self.len += 1;
+        true
+    }
+
+    fn remove_at(&mut self, pos: usize) -> bool {
+        if pos >= self.len {
+            return false;
+        }
+        let mut i = pos;
+        while i + 1 < self.len {
+            self.data[i] = self.data[i + 1];
+            i += 1;
+        }
+        self.len -= 1;
+        true
+    }
+
     fn push_ascii(&mut self, byte: u8) {
         if self.len < N {
             self.data[self.len] = byte;
             self.len += 1;
-        }
-    }
-
-    fn pop(&mut self) {
-        if self.len > 0 {
-            self.len -= 1;
         }
     }
 }
@@ -201,7 +257,11 @@ struct TerminalState {
     lines: [StackBuf<TERM_LINE_LEN>; TERM_LINES],
     line_count: usize,
     input: StackBuf<TERM_INPUT_LEN>,
+    cursor: usize,
     scroll: usize,
+    history: [StackBuf<TERM_INPUT_LEN>; TERM_HISTORY],
+    history_len: usize,
+    history_idx: Option<usize>,
 }
 
 impl TerminalState {
@@ -210,9 +270,13 @@ impl TerminalState {
             lines: [StackBuf::new(); TERM_LINES],
             line_count: 0,
             input: StackBuf::new(),
+            cursor: 0,
             scroll: 0,
+            history: [StackBuf::new(); TERM_HISTORY],
+            history_len: 0,
+            history_idx: None,
         };
-        term.push_line("PulseOS v0.3.0 terminal");
+        term.push_line("PulseOS v0.4.0 terminal");
         term.push_line("Type 'help' for commands.");
         term
     }
@@ -220,6 +284,58 @@ impl TerminalState {
     fn clear(&mut self) {
         self.line_count = 0;
         self.scroll = 0;
+    }
+
+    fn push_history(&mut self, cmd: StackBuf<TERM_INPUT_LEN>) {
+        if cmd.as_str().trim().is_empty() {
+            return;
+        }
+        if self.history_len > 0 && self.history[self.history_len - 1].as_str() == cmd.as_str() {
+            self.history_idx = None;
+            return;
+        }
+        if self.history_len < TERM_HISTORY {
+            self.history[self.history_len] = cmd;
+            self.history_len += 1;
+        } else {
+            let mut i = 1;
+            while i < TERM_HISTORY {
+                self.history[i - 1] = self.history[i];
+                i += 1;
+            }
+            self.history[TERM_HISTORY - 1] = cmd;
+        }
+        self.history_idx = None;
+    }
+
+    fn history_up(&mut self) {
+        if self.history_len == 0 {
+            return;
+        }
+        let next = match self.history_idx {
+            None => self.history_len - 1,
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.history_idx = Some(next);
+        self.input = self.history[next];
+        self.cursor = self.input.len;
+    }
+
+    fn history_down(&mut self) {
+        let Some(cur) = self.history_idx else {
+            return;
+        };
+        if cur + 1 < self.history_len {
+            let next = cur + 1;
+            self.history_idx = Some(next);
+            self.input = self.history[next];
+            self.cursor = self.input.len;
+        } else {
+            self.history_idx = None;
+            self.input.clear();
+            self.cursor = 0;
+        }
     }
 
     fn push_line(&mut self, text: &str) {
@@ -275,26 +391,93 @@ impl TerminalState {
     }
 }
 
+struct NotesState {
+    lines: [StackBuf<NOTES_LINE_LEN>; NOTES_LINES],
+    row: usize,
+    col: usize,
+}
+
+impl NotesState {
+    fn new() -> Self {
+        let mut notes = Self {
+            lines: [StackBuf::new(); NOTES_LINES],
+            row: 0,
+            col: 0,
+        };
+        notes.lines[0].set_str("PulseOS scratchpad");
+        notes.lines[1].set_str("Click here and type.");
+        notes.row = 1;
+        notes.col = notes.lines[1].len;
+        notes
+    }
+
+    fn clear(&mut self) {
+        let mut i = 0;
+        while i < NOTES_LINES {
+            self.lines[i].clear();
+            i += 1;
+        }
+        self.row = 0;
+        self.col = 0;
+    }
+
+    fn load_bytes(&mut self, bytes: &[u8]) {
+        self.clear();
+        let mut r = 0usize;
+        for &b in bytes {
+            if b == b'\r' {
+                continue;
+            }
+            if b == b'\n' {
+                r += 1;
+                if r >= NOTES_LINES {
+                    break;
+                }
+            } else if matches!(b, 0x20..=0x7E) {
+                self.lines[r].push_ascii(b);
+            }
+        }
+        self.row = 0;
+        self.col = 0;
+    }
+
+    fn total_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut i = 0;
+        while i < NOTES_LINES {
+            total += self.lines[i].len;
+            i += 1;
+        }
+        total
+    }
+}
+
 pub struct Desktop {
     width: u32,
     height: u32,
     mode: RuntimeMode,
+    theme_kind: ThemeKind,
     theme: Theme,
+    font_kind: FontKind,
     windows: [Option<Window>; MAX_WINDOWS],
     z_order: [usize; MAX_WINDOWS],
     window_count: usize,
     focused: Option<usize>,
     drag: Option<DragState>,
+    last_click: Option<LastClick>,
     pointer_x: i32,
     pointer_y: i32,
     left_down: bool,
     show_grid: bool,
+    bg_dirty: bool,
     counter: u32,
+    now_ms: u64,
     uptime_secs: u64,
     last_key: StackBuf<KEY_BUF_LEN>,
     last_dirty_count: usize,
     files: FilesState,
     terminal: TerminalState,
+    notes: NotesState,
 }
 
 impl Desktop {
@@ -303,61 +486,101 @@ impl Desktop {
     }
 
     pub fn with_mode(width: u32, height: u32, mode: RuntimeMode) -> Self {
+        let theme_kind = ThemeKind::PulseDark;
         let mut desktop = Self {
             width,
             height,
             mode,
-            theme: PULSE_DARK,
+            theme_kind,
+            theme: theme_kind.theme(),
+            font_kind: FontKind::Tall8x16,
             windows: [None; MAX_WINDOWS],
             z_order: [0; MAX_WINDOWS],
             window_count: 0,
             focused: None,
             drag: None,
+            last_click: None,
             pointer_x: (width / 2) as i32,
             pointer_y: (height / 2) as i32,
             left_down: false,
             show_grid: true,
+            bg_dirty: true,
             counter: 0,
+            now_ms: 0,
             uptime_secs: 0,
             last_key: StackBuf::new(),
             last_dirty_count: 0,
             files: FilesState::new(),
             terminal: TerminalState::new(),
+            notes: NotesState::new(),
         };
         desktop.last_key.set_str("-");
 
-        let right_w = width.saturating_sub(448).clamp(320, 620);
-        let right_h_top = (height.saturating_sub(110) / 2).clamp(180, 300);
-        let right_h_bot = height.saturating_sub(right_h_top + 96).clamp(190, 340);
+        let right_w = width.saturating_sub(444).clamp(340, 760);
+        let right_h_top = (height.saturating_sub(104) / 2).clamp(200, 320);
+        let right_h_bot = height.saturating_sub(right_h_top + 88).clamp(210, 380);
 
         desktop.add_window(Window::new(
             1,
             "Welcome",
             "Welcome",
-            Rect::new(28, 56, 380, 240),
+            Rect::new(24, 52, 384, 248),
+            340,
+            210,
+            true,
             WindowKind::Welcome,
         ));
         desktop.add_window(Window::new(
             2,
             "System Info",
             "SysInfo",
-            Rect::new(28, 316, 380, 260),
+            Rect::new(24, 316, 384, 272),
+            320,
+            220,
+            true,
             WindowKind::SystemInfo,
         ));
         desktop.add_window(Window::new(
             3,
             "Files",
             "Files",
-            Rect::new(428, 56, right_w, right_h_top),
+            Rect::new(424, 52, right_w, right_h_top),
+            340,
+            190,
+            true,
             WindowKind::Files,
         ));
         desktop.add_window(Window::new(
             4,
             "Terminal",
             "Terminal",
-            Rect::new(428, 76 + right_h_top as i32, right_w, right_h_bot),
+            Rect::new(424, 68 + right_h_top as i32, right_w, right_h_bot),
+            340,
+            190,
+            true,
             WindowKind::Terminal,
         ));
+        desktop.add_window(Window::new(
+            5,
+            "Settings",
+            "Settings",
+            Rect::new(220, 110, 388, 256),
+            340,
+            230,
+            false,
+            WindowKind::Settings,
+        ));
+        desktop.add_window(Window::new(
+            6,
+            "Notes",
+            "Notes",
+            Rect::new(260, 140, 448, 290),
+            340,
+            210,
+            false,
+            WindowKind::Notes,
+        ));
+        desktop.focus_top_visible();
         desktop
     }
 
@@ -377,6 +600,14 @@ impl Desktop {
         self.mode
     }
 
+    pub const fn theme_kind(&self) -> ThemeKind {
+        self.theme_kind
+    }
+
+    pub const fn font_kind(&self) -> FontKind {
+        self.font_kind
+    }
+
     pub const fn pointer(&self) -> (i32, i32) {
         (self.pointer_x, self.pointer_y)
     }
@@ -387,6 +618,22 @@ impl Desktop {
 
     pub const fn show_grid(&self) -> bool {
         self.show_grid
+    }
+
+    pub fn take_bg_dirty(&mut self) -> bool {
+        let flag = self.bg_dirty;
+        self.bg_dirty = false;
+        flag
+    }
+
+    pub fn rebuild_wallpaper(&self, bg_buf: &mut [u32]) {
+        if let Some(mut surface) = Surface::new(bg_buf, self.width, self.height, self.width as usize) {
+            let full = surface.bounds();
+            surface.fill_gradient_v(full, self.theme.bg_top, self.theme.bg_bottom);
+            if self.show_grid {
+                self.draw_grid(&mut surface, full);
+            }
+        }
     }
 
     pub fn focused_window_id(&self) -> Option<u32> {
@@ -404,12 +651,30 @@ impl Desktop {
             .and_then(|idx| self.windows[idx].as_ref().map(|w| w.visible))
     }
 
+    pub fn window_maximized(&self, id: u32) -> Option<bool> {
+        self.find_window_index(id)
+            .and_then(|idx| self.windows[idx].as_ref().map(|w| w.maximized))
+    }
+
     pub fn terminal_line_count(&self) -> usize {
         self.terminal.line_count
     }
 
+    pub fn terminal_input(&self) -> &str {
+        self.terminal.input.as_str()
+    }
+
     pub fn files_viewing(&self) -> bool {
         self.files.viewing
+    }
+
+    pub fn notes_bytes(&self) -> usize {
+        self.notes.total_bytes()
+    }
+
+    pub fn set_time_ms<const N: usize>(&mut self, ms: u64, dirty: &mut DirtyRegions<N>) {
+        self.now_ms = ms;
+        self.set_uptime_secs(ms / 1000, dirty);
     }
 
     pub fn set_uptime_secs<const N: usize>(&mut self, secs: u64, dirty: &mut DirtyRegions<N>) {
@@ -468,7 +733,9 @@ impl Desktop {
                 self.on_wheel(delta, x, y, dirty);
                 DesktopAction::None
             }
-            InputEvent::KeyDown { code, scalar, .. } => self.on_key_down(code, scalar, dirty, fs),
+            InputEvent::KeyDown { code, scalar, mods } => {
+                self.on_key_down(code, scalar, mods, dirty, fs)
+            }
             _ => DesktopAction::None,
         }
     }
@@ -478,18 +745,36 @@ impl Desktop {
         surface: &mut Surface<'_>,
         dirty: &DirtyRegions<N>,
     ) {
+        self.render_dirty_with_bg(surface, dirty, None);
+    }
+
+    pub fn render_dirty_with_bg<const N: usize>(
+        &mut self,
+        surface: &mut Surface<'_>,
+        dirty: &DirtyRegions<N>,
+        bg_cache: Option<&[u32]>,
+    ) {
         if dirty.is_empty() {
             return;
         }
         self.last_dirty_count = dirty.len();
         for &damage in dirty.as_slice() {
             let region = Rect::from_damage_rect(damage);
-            self.render_region(surface, region);
+            self.render_region_with_bg(surface, region, bg_cache);
         }
         surface.reset_clip();
     }
 
     pub fn render_region(&self, surface: &mut Surface<'_>, region: Rect) {
+        self.render_region_with_bg(surface, region, None);
+    }
+
+    pub fn render_region_with_bg(
+        &self,
+        surface: &mut Surface<'_>,
+        region: Rect,
+        bg_cache: Option<&[u32]>,
+    ) {
         let clip = surface.bounds().intersect(region);
         if clip.is_empty() {
             return;
@@ -497,7 +782,7 @@ impl Desktop {
         surface.set_clip(clip);
 
         if rect_contains(self.panel_rect(), clip) {
-            self.draw_panel(surface);
+            self.draw_panel(surface, bg_cache.is_some());
             if cursor_rect(self.pointer_x, self.pointer_y).intersects(clip) {
                 draw_cursor(surface, self.pointer_x, self.pointer_y, self.left_down, &self.theme);
             }
@@ -512,7 +797,7 @@ impl Desktop {
             let idx = self.z_order[i];
             if let Some(win) = self.windows[idx].as_ref()
                 && win.visible
-                && window_opaque_covers(win.rect, clip)
+                && window_opaque_covers(win.rect, clip, win.maximized)
             {
                 start_order = i;
                 occluded = true;
@@ -521,9 +806,15 @@ impl Desktop {
         }
 
         if !occluded {
-            surface.fill_gradient_v(surface.bounds(), self.theme.bg_top, self.theme.bg_bottom);
-            if self.show_grid {
-                self.draw_grid(surface, clip);
+            if let Some(bg) = bg_cache
+                && bg.len() >= (self.width as usize).saturating_mul(self.height as usize)
+            {
+                surface.blit_opaque(0, 0, bg, self.width, self.height, self.width as usize);
+            } else {
+                surface.fill_gradient_v(surface.bounds(), self.theme.bg_top, self.theme.bg_bottom);
+                if self.show_grid {
+                    self.draw_grid(surface, clip);
+                }
             }
         }
 
@@ -534,17 +825,63 @@ impl Desktop {
                 && win.paint_bounds().intersects(clip)
             {
                 let is_focused = self.focused == Some(idx);
-                self.draw_window(surface, win, is_focused, clip);
+                self.draw_window(surface, win, is_focused, clip, bg_cache.is_some());
             }
         }
 
         if self.panel_rect().intersects(clip) {
-            self.draw_panel(surface);
+            self.draw_panel(surface, bg_cache.is_some());
         }
 
         if cursor_rect(self.pointer_x, self.pointer_y).intersects(clip) {
             draw_cursor(surface, self.pointer_x, self.pointer_y, self.left_down, &self.theme);
         }
+    }
+
+    fn set_theme<const N: usize>(&mut self, kind: ThemeKind, dirty: &mut DirtyRegions<N>) {
+        if self.theme_kind == kind {
+            return;
+        }
+        self.theme_kind = kind;
+        self.theme = kind.theme();
+        self.bg_dirty = true;
+        self.invalidate_all(dirty);
+    }
+
+    fn set_font<const N: usize>(&mut self, font: FontKind, dirty: &mut DirtyRegions<N>) {
+        if self.font_kind == font {
+            return;
+        }
+        self.font_kind = font;
+        self.invalidate_all(dirty);
+    }
+
+    fn toggle_grid<const N: usize>(&mut self, dirty: &mut DirtyRegions<N>) {
+        self.show_grid = !self.show_grid;
+        self.bg_dirty = true;
+        self.invalidate_all(dirty);
+    }
+
+    fn toggle_maximize<const N: usize>(&mut self, idx: usize, dirty: &mut DirtyRegions<N>) {
+        let Some(win) = self.windows[idx].as_mut() else {
+            return;
+        };
+        dirty.add(win.paint_bounds());
+        if win.maximized {
+            win.rect = win.saved_rect;
+            win.maximized = false;
+        } else {
+            win.saved_rect = win.rect;
+            win.rect = Rect::new(
+                0,
+                PANEL_HEIGHT as i32,
+                self.width,
+                self.height.saturating_sub(PANEL_HEIGHT),
+            );
+            win.maximized = true;
+        }
+        dirty.add(win.paint_bounds());
+        self.drag = None;
     }
 
     fn add_window(&mut self, win: Window) {
@@ -555,7 +892,9 @@ impl Desktop {
         self.windows[idx] = Some(win);
         self.z_order[idx] = idx;
         self.window_count += 1;
-        self.focused = Some(idx);
+        if win.visible {
+            self.focused = Some(idx);
+        }
     }
 
     fn find_window_index(&self, id: u32) -> Option<usize> {
@@ -572,6 +911,13 @@ impl Desktop {
     fn focused_kind(&self) -> Option<WindowKind> {
         let idx = self.focused?;
         self.windows[idx].as_ref().filter(|w| w.visible).map(|w| w.kind)
+    }
+
+    fn text_line_height(&self) -> u32 {
+        match self.font_kind {
+            FontKind::Small8x8 => 12,
+            FontKind::Tall8x16 => 18,
+        }
     }
 
     const fn panel_rect(&self) -> Rect {
@@ -682,18 +1028,44 @@ impl Desktop {
             && let Some(win) = self.windows[drag.win_idx].as_mut()
             && win.visible
         {
-            let max_x = self.width as i32 - 48;
-            let min_x = 48 - win.rect.width as i32;
-            let max_y = self.height as i32 - TITLE_BAR_HEIGHT as i32;
-            let new_x = clamped_x.saturating_sub(drag.offset_x).clamp(min_x, max_x);
-            let new_y = clamped_y
-                .saturating_sub(drag.offset_y)
-                .clamp(PANEL_HEIGHT as i32, max_y);
-            if new_x != win.rect.x || new_y != win.rect.y {
-                dirty.add(win.paint_bounds());
-                win.rect.x = new_x;
-                win.rect.y = new_y;
-                dirty.add(win.paint_bounds());
+            match drag.kind {
+                DragKind::Move { offset_x, offset_y } => {
+                    if win.maximized {
+                        return;
+                    }
+                    let max_x = self.width as i32 - 48;
+                    let min_x = 48 - win.rect.width as i32;
+                    let max_y = self.height as i32 - TITLE_BAR_HEIGHT as i32;
+                    let new_x = clamped_x.saturating_sub(offset_x).clamp(min_x, max_x);
+                    let new_y = clamped_y
+                        .saturating_sub(offset_y)
+                        .clamp(PANEL_HEIGHT as i32, max_y);
+                    if new_x != win.rect.x || new_y != win.rect.y {
+                        dirty.add(win.paint_bounds());
+                        win.rect.x = new_x;
+                        win.rect.y = new_y;
+                        dirty.add(win.paint_bounds());
+                    }
+                }
+                DragKind::Resize {
+                    start_x,
+                    start_y,
+                    start_w,
+                    start_h,
+                } => {
+                    let dx = clamped_x.saturating_sub(start_x);
+                    let dy = clamped_y.saturating_sub(start_y);
+                    let max_w = (self.width as i32 - win.rect.x).max(win.min_width as i32) as u32;
+                    let max_h = (self.height as i32 - win.rect.y).max(win.min_height as i32) as u32;
+                    let new_w = (start_w as i32 + dx).clamp(win.min_width as i32, max_w as i32) as u32;
+                    let new_h = (start_h as i32 + dy).clamp(win.min_height as i32, max_h as i32) as u32;
+                    if new_w != win.rect.width || new_h != win.rect.height {
+                        dirty.add(win.paint_bounds());
+                        win.rect.width = new_w;
+                        win.rect.height = new_h;
+                        dirty.add(win.paint_bounds());
+                    }
+                }
             }
         }
     }
@@ -728,19 +1100,20 @@ impl Desktop {
         while i > 0 {
             i -= 1;
             let idx = self.z_order[i];
-            let (hit, origin, kind, bounds, content) = match self.windows[idx].as_ref() {
+            let (hit, origin, kind, bounds, content, maximized) = match self.windows[idx].as_ref() {
                 Some(win) => (
                     win.hit_test(x, y),
                     win.rect,
                     win.kind,
                     win.paint_bounds(),
                     win.content_rect(),
+                    win.maximized,
                 ),
                 None => continue,
             };
             match hit {
                 WindowHit::None => {}
-                WindowHit::CloseButton => {
+                WindowHit::CloseButton | WindowHit::MinimizeButton => {
                     if let Some(win) = self.windows[idx].as_mut() {
                         win.visible = false;
                     }
@@ -757,13 +1130,54 @@ impl Desktop {
                     }
                     return DesktopAction::None;
                 }
-                WindowHit::TitleBar => {
+                WindowHit::MaximizeButton => {
+                    self.bring_to_front(idx, dirty);
+                    self.toggle_maximize(idx, dirty);
+                    return DesktopAction::None;
+                }
+                WindowHit::ResizeGrip => {
                     self.bring_to_front(idx, dirty);
                     self.drag = Some(DragState {
                         win_idx: idx,
-                        offset_x: x.saturating_sub(origin.x),
-                        offset_y: y.saturating_sub(origin.y),
+                        kind: DragKind::Resize {
+                            start_x: x,
+                            start_y: y,
+                            start_w: origin.width,
+                            start_h: origin.height,
+                        },
                     });
+                    return DesktopAction::None;
+                }
+                WindowHit::TitleBar => {
+                    self.bring_to_front(idx, dirty);
+                    let is_dbl = if let Some(prev) = self.last_click {
+                        prev.win_idx == idx
+                            && self.now_ms.saturating_sub(prev.time_ms) <= DOUBLE_CLICK_MS
+                            && (x - prev.x).abs() <= DOUBLE_CLICK_DIST
+                            && (y - prev.y).abs() <= DOUBLE_CLICK_DIST
+                    } else {
+                        false
+                    };
+                    if is_dbl {
+                        self.last_click = None;
+                        self.toggle_maximize(idx, dirty);
+                        return DesktopAction::None;
+                    }
+                    self.last_click = Some(LastClick {
+                        win_idx: idx,
+                        time_ms: self.now_ms,
+                        x,
+                        y,
+                    });
+                    if !maximized {
+                        self.drag = Some(DragState {
+                            win_idx: idx,
+                            kind: DragKind::Move {
+                                offset_x: x.saturating_sub(origin.x),
+                                offset_y: y.saturating_sub(origin.y),
+                            },
+                        });
+                    }
                     return DesktopAction::None;
                 }
                 WindowHit::Body => {
@@ -775,12 +1189,17 @@ impl Desktop {
                                 dirty.add(welcome_counter_btn(content));
                                 self.invalidate_sysinfo_row(SYSINFO_ROW_CLICKS, dirty);
                             } else if welcome_grid_btn(content).contains(x, y) {
-                                self.show_grid = !self.show_grid;
-                                self.invalidate_all(dirty);
+                                self.toggle_grid(dirty);
                             }
                         }
                         WindowKind::Files => {
                             self.on_files_click(content, x, y, dirty, fs);
+                        }
+                        WindowKind::Settings => {
+                            self.on_settings_click(content, x, y, dirty);
+                        }
+                        WindowKind::Notes => {
+                            self.on_notes_click(content, x, y, dirty, fs);
                         }
                         _ => {}
                     }
@@ -789,6 +1208,56 @@ impl Desktop {
             }
         }
         DesktopAction::None
+    }
+
+    fn on_settings_click<const N: usize>(
+        &mut self,
+        content: Rect,
+        x: i32,
+        y: i32,
+        dirty: &mut DirtyRegions<N>,
+    ) {
+        let dark = settings_theme_btn(content, 0);
+        let ocean = settings_theme_btn(content, 1);
+        let light = settings_theme_btn(content, 2);
+        let f16 = settings_font_btn(content, 0);
+        let f8 = settings_font_btn(content, 1);
+        let grid = settings_grid_btn(content);
+
+        if dark.contains(x, y) {
+            self.set_theme(ThemeKind::PulseDark, dirty);
+        } else if ocean.contains(x, y) {
+            self.set_theme(ThemeKind::OceanDark, dirty);
+        } else if light.contains(x, y) {
+            self.set_theme(ThemeKind::PulseLight, dirty);
+        } else if f16.contains(x, y) {
+            self.set_font(FontKind::Tall8x16, dirty);
+        } else if f8.contains(x, y) {
+            self.set_font(FontKind::Small8x8, dirty);
+        } else if grid.contains(x, y) {
+            self.toggle_grid(dirty);
+        }
+    }
+
+    fn on_notes_click<const N: usize>(
+        &mut self,
+        content: Rect,
+        x: i32,
+        y: i32,
+        dirty: &mut DirtyRegions<N>,
+        fs: &dyn FsProvider,
+    ) {
+        if notes_clear_btn(content).contains(x, y) {
+            self.notes.clear();
+            dirty.add(content);
+        } else if notes_load_btn(content).contains(x, y) {
+            let mut buf = [0u8; 1024];
+            let got = fs.read_file("notes/roadmap.txt", &mut buf);
+            if got > 0 {
+                self.notes.load_bytes(&buf[..got]);
+            }
+            dirty.add(content);
+        }
     }
 
     fn on_files_click<const N: usize>(
@@ -845,11 +1314,12 @@ impl Desktop {
             if hit == WindowHit::None {
                 continue;
             }
+            let lh = self.text_line_height();
             match kind {
                 WindowKind::Files => {
                     let body_h = content.height.saturating_sub(FILE_HEADER_HEIGHT);
                     if self.files.viewing {
-                        let visible = (body_h / TERM_LINE_HEIGHT) as usize;
+                        let visible = (body_h / lh) as usize;
                         let max_scroll = self.files.view_line_count().saturating_sub(visible);
                         if delta > 0 {
                             self.files.view_scroll = self.files.view_scroll.saturating_sub(2);
@@ -868,7 +1338,8 @@ impl Desktop {
                     dirty.add(content);
                 }
                 WindowKind::Terminal => {
-                    let visible = (content.height.saturating_sub(24) / TERM_LINE_HEIGHT) as usize;
+                    let input_area = lh + 12;
+                    let visible = (content.height.saturating_sub(input_area) / lh) as usize;
                     let max_scroll = self.terminal.line_count.saturating_sub(visible);
                     if delta > 0 {
                         self.terminal.scroll = (self.terminal.scroll + 2).min(max_scroll);
@@ -893,6 +1364,7 @@ impl Desktop {
         &mut self,
         code: KeyCode,
         scalar: u32,
+        mods: Modifiers,
         dirty: &mut DirtyRegions<N>,
         fs: &dyn FsProvider,
     ) -> DesktopAction {
@@ -902,12 +1374,24 @@ impl Desktop {
             KeyCode::F2 => self.open_window_index(1, dirty),
             KeyCode::F3 => self.open_window_index(2, dirty),
             KeyCode::F4 => self.open_window_index(3, dirty),
-            KeyCode::Tab => self.cycle_focus(dirty),
+            KeyCode::Tab => {
+                if self.focused_kind() == Some(WindowKind::Terminal) && self.terminal.input.len > 0 {
+                    self.complete_terminal_input(fs);
+                    self.invalidate_window_kind(WindowKind::Terminal, dirty);
+                } else {
+                    self.cycle_focus(dirty);
+                }
+            }
             _ => {
                 if self.focused_kind() == Some(WindowKind::Terminal) {
-                    let action = self.on_terminal_key(code, scalar, dirty, fs);
+                    let action = self.on_terminal_key(code, scalar, mods, dirty, fs);
                     self.record_last_key(code, scalar, dirty);
                     return action;
+                }
+                if self.focused_kind() == Some(WindowKind::Notes) {
+                    self.on_notes_key(code, scalar, dirty);
+                    self.record_last_key(code, scalar, dirty);
+                    return DesktopAction::None;
                 }
                 if code == KeyCode::Char && (scalar == 'r' as u32 || scalar == 'R' as u32) {
                     self.invalidate_all(dirty);
@@ -944,38 +1428,176 @@ impl Desktop {
         self.invalidate_sysinfo_row(SYSINFO_ROW_LAST_KEY, dirty);
     }
 
+    fn complete_terminal_input(&mut self, fs: &dyn FsProvider) {
+        let cur = self.terminal.input.as_str();
+        if cur.contains(' ') {
+            let Some(space_pos) = cur.rfind(' ') else {
+                return;
+            };
+            let prefix = &cur[space_pos + 1..];
+            let mut entries = [FsDirEntry::empty(); MAX_DIR_ENTRIES];
+            let count = fs.list_dir("", &mut entries);
+            for entry in &entries[..count] {
+                let name = entry.name_str();
+                if name.starts_with(prefix) {
+                    let mut out = StackBuf::<TERM_INPUT_LEN>::new();
+                    let _ = write!(out, "{}{}", &cur[..space_pos + 1], name);
+                    if entry.is_dir() {
+                        out.push_ascii(b'/');
+                    }
+                    self.terminal.input = out;
+                    self.terminal.cursor = self.terminal.input.len;
+                    return;
+                }
+            }
+            return;
+        }
+        for cmd in BUILTIN_CMDS {
+            if cmd.starts_with(cur) {
+                self.terminal.input.set_str(cmd);
+                self.terminal.cursor = self.terminal.input.len;
+                return;
+            }
+        }
+    }
+
     fn on_terminal_key<const N: usize>(
         &mut self,
         code: KeyCode,
         scalar: u32,
+        mods: Modifiers,
         dirty: &mut DirtyRegions<N>,
         fs: &dyn FsProvider,
     ) -> DesktopAction {
         let mut action = DesktopAction::None;
+        if mods.contains(Modifiers::CTRL)
+            && code == KeyCode::Char
+            && (scalar == 'l' as u32 || scalar == 'L' as u32)
+        {
+            self.terminal.clear();
+            self.invalidate_window_kind(WindowKind::Terminal, dirty);
+            return DesktopAction::None;
+        }
+
         match code {
             KeyCode::Backspace => {
-                self.terminal.input.pop();
+                if self.terminal.cursor > 0 {
+                    let pos = self.terminal.cursor - 1;
+                    if self.terminal.input.remove_at(pos) {
+                        self.terminal.cursor = pos;
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                let _ = self.terminal.input.remove_at(self.terminal.cursor);
+            }
+            KeyCode::Left => {
+                self.terminal.cursor = self.terminal.cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                self.terminal.cursor = (self.terminal.cursor + 1).min(self.terminal.input.len);
+            }
+            KeyCode::Home => {
+                self.terminal.cursor = 0;
+            }
+            KeyCode::End => {
+                self.terminal.cursor = self.terminal.input.len;
+            }
+            KeyCode::Up => {
+                self.terminal.history_up();
+            }
+            KeyCode::Down => {
+                self.terminal.history_down();
             }
             KeyCode::Enter => {
                 let cmd_buf = self.terminal.input;
                 self.terminal.input.clear();
+                self.terminal.cursor = 0;
+                self.terminal.push_history(cmd_buf);
                 let mut echo = StackBuf::<TERM_LINE_LEN>::new();
                 let _ = write!(echo, "> {}", cmd_buf.as_str());
                 self.terminal.push_raw(echo);
                 action = self.exec_terminal_cmd(cmd_buf.as_str(), dirty, fs);
             }
             KeyCode::Space => {
-                self.terminal.input.push_ascii(b' ');
+                if self.terminal.input.insert_ascii(self.terminal.cursor, b' ') {
+                    self.terminal.cursor += 1;
+                }
             }
             KeyCode::Char => {
-                if matches!(scalar, 0x20..=0x7E) {
-                    self.terminal.input.push_ascii(scalar as u8);
+                if matches!(scalar, 0x20..=0x7E)
+                    && self
+                        .terminal
+                        .input
+                        .insert_ascii(self.terminal.cursor, scalar as u8)
+                {
+                    self.terminal.cursor += 1;
                 }
             }
             _ => {}
         }
         self.invalidate_window_kind(WindowKind::Terminal, dirty);
         action
+    }
+
+    fn on_notes_key<const N: usize>(
+        &mut self,
+        code: KeyCode,
+        scalar: u32,
+        dirty: &mut DirtyRegions<N>,
+    ) {
+        match code {
+            KeyCode::Backspace => {
+                if self.notes.col > 0 {
+                    let pos = self.notes.col - 1;
+                    if self.notes.lines[self.notes.row].remove_at(pos) {
+                        self.notes.col = pos;
+                    }
+                } else if self.notes.row > 0 {
+                    self.notes.row -= 1;
+                    self.notes.col = self.notes.lines[self.notes.row].len;
+                }
+            }
+            KeyCode::Enter => {
+                if self.notes.row + 1 < NOTES_LINES {
+                    self.notes.row += 1;
+                    self.notes.col = self.notes.lines[self.notes.row].len;
+                }
+            }
+            KeyCode::Left => {
+                self.notes.col = self.notes.col.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                let max = self.notes.lines[self.notes.row].len;
+                self.notes.col = (self.notes.col + 1).min(max);
+            }
+            KeyCode::Up => {
+                if self.notes.row > 0 {
+                    self.notes.row -= 1;
+                    self.notes.col = self.notes.col.min(self.notes.lines[self.notes.row].len);
+                }
+            }
+            KeyCode::Down => {
+                if self.notes.row + 1 < NOTES_LINES {
+                    self.notes.row += 1;
+                    self.notes.col = self.notes.col.min(self.notes.lines[self.notes.row].len);
+                }
+            }
+            KeyCode::Space => {
+                if self.notes.lines[self.notes.row].insert_ascii(self.notes.col, b' ') {
+                    self.notes.col += 1;
+                }
+            }
+            KeyCode::Char => {
+                if matches!(scalar, 0x20..=0x7E)
+                    && self.notes.lines[self.notes.row].insert_ascii(self.notes.col, scalar as u8)
+                {
+                    self.notes.col += 1;
+                }
+            }
+            _ => {}
+        }
+        self.invalidate_window_kind(WindowKind::Notes, dirty);
     }
 
     fn exec_terminal_cmd<const N: usize>(
@@ -989,12 +1611,12 @@ impl Desktop {
             return DesktopAction::None;
         }
         if cmd == "help" {
-            self.terminal.push_line("help ls cat clear ticks grid");
-            self.terminal.push_line("about poweroff exit");
+            self.terminal.push_line("help ls cat clear ticks grid uname");
+            self.terminal.push_line("theme font settings notes poweroff exit");
         } else if cmd == "clear" {
             self.terminal.clear();
-        } else if cmd == "about" {
-            self.terminal.push_line("PulseOS v0.3.0 (x86_64 no_std)");
+        } else if cmd == "uname" || cmd == "about" {
+            self.terminal.push_line("PulseOS v0.4.0 (x86_64 no_std)");
             self.terminal.push_line("Kernel: ferrum-kernel v0.3.0");
             self.terminal.push_line(self.mode.label());
         } else if cmd == "ticks" {
@@ -1002,10 +1624,26 @@ impl Desktop {
             let _ = write!(line, "uptime: {}s", self.uptime_secs);
             self.terminal.push_raw(line);
         } else if cmd == "grid" {
-            self.show_grid = !self.show_grid;
-            self.invalidate_all(dirty);
+            self.toggle_grid(dirty);
             self.terminal
                 .push_line(if self.show_grid { "grid: ON" } else { "grid: OFF" });
+        } else if cmd == "settings" {
+            self.open_window_index(4, dirty);
+        } else if cmd == "notes" {
+            self.open_window_index(5, dirty);
+        } else if let Some(arg) = cmd.strip_prefix("theme ") {
+            match arg.trim() {
+                "dark" => self.set_theme(ThemeKind::PulseDark, dirty),
+                "ocean" => self.set_theme(ThemeKind::OceanDark, dirty),
+                "light" => self.set_theme(ThemeKind::PulseLight, dirty),
+                _ => self.terminal.push_line("usage: theme <dark|ocean|light>"),
+            }
+        } else if let Some(arg) = cmd.strip_prefix("font ") {
+            match arg.trim() {
+                "8x16" => self.set_font(FontKind::Tall8x16, dirty),
+                "8x8" => self.set_font(FontKind::Small8x8, dirty),
+                _ => self.terminal.push_line("usage: font <8x16|8x8>"),
+            }
         } else if cmd == "poweroff" {
             return DesktopAction::PowerOff;
         } else if cmd == "exit" {
@@ -1052,13 +1690,6 @@ impl Desktop {
         if self.window_count < 2 {
             return;
         }
-        let bottom = self.z_order[0];
-        if let Some(win) = self.windows[bottom].as_ref()
-            && win.visible
-        {
-            self.bring_to_front(bottom, dirty);
-            return;
-        }
         for i in 0..self.window_count {
             let idx = self.z_order[i];
             if Some(idx) != self.focused
@@ -1085,7 +1716,7 @@ impl Desktop {
         }
     }
 
-    fn draw_panel(&self, surface: &mut Surface<'_>) {
+    fn draw_panel(&self, surface: &mut Surface<'_>, _bg_cached: bool) {
         let panel = self.panel_rect();
         surface.fill_rect(panel, self.theme.panel_bg);
         surface.fill_rect(
@@ -1095,7 +1726,7 @@ impl Desktop {
 
         surface.fill_rounded_rect(Rect::new(12, 8, 18, 18), 5, self.theme.accent);
         surface.draw_text(38, 8, "PulseOS", self.theme.panel_text, 1);
-        surface.draw_text(38, 19, "desktop v0.3", self.theme.panel_muted, 1);
+        surface.draw_text(38, 19, "desktop v0.4", self.theme.panel_muted, 1);
 
         for idx in 0..self.window_count {
             if let Some(win) = self.windows[idx].as_ref() {
@@ -1120,20 +1751,20 @@ impl Desktop {
                 };
                 surface.fill_rounded_rect(chip, 5, bg);
                 surface.stroke_rounded_rect(chip, 5, border);
-                surface.fill_rounded_rect(Rect::new(chip.x + 8, chip.y + 8, 6, 6), 2, dot_color);
+                surface.fill_rounded_rect(Rect::new(chip.x + 6, chip.y + 8, 6, 6), 2, dot_color);
                 let text_color = if win.visible {
                     self.theme.panel_text
                 } else {
                     self.theme.panel_muted
                 };
-                surface.draw_text(chip.x + 20, chip.y + 7, win.chip_title, text_color, 1);
+                surface.draw_text(chip.x + 16, chip.y + 7, win.chip_title, text_color, 1);
             }
         }
 
         let power = self.panel_power_rect();
         surface.fill_rounded_rect(power, 5, Color::rgba(0xEF, 0x44, 0x44, 0x28));
         surface.stroke_rounded_rect(power, 5, self.theme.danger);
-        surface.draw_text(power.x + 11, power.y + 7, "Power", self.theme.panel_text, 1);
+        surface.draw_text(power.x + 10, power.y + 7, "Power", self.theme.panel_text, 1);
 
         let mut right_buf = StackBuf::<32>::new();
         let mins = self.uptime_secs / 60;
@@ -1141,7 +1772,7 @@ impl Desktop {
         let _ = write!(right_buf, "up {:02}:{:02}  d:{}", mins, secs, self.last_dirty_count);
         let text_w = right_buf.as_str().len() as i32 * 8;
         surface.draw_text(
-            power.x - text_w - 14,
+            power.x - text_w - 12,
             13,
             right_buf.as_str(),
             self.theme.panel_muted,
@@ -1149,11 +1780,19 @@ impl Desktop {
         );
     }
 
-    fn draw_window(&self, surface: &mut Surface<'_>, win: &Window, focused: bool, clip: Rect) {
-        let shadow = win.shadow_rect();
-        surface.fill_rounded_rect(shadow, WINDOW_RADIUS, self.theme.shadow);
-
-        surface.fill_rounded_rect(win.rect, WINDOW_RADIUS, self.theme.win_bg);
+    fn draw_window(
+        &self,
+        surface: &mut Surface<'_>,
+        win: &Window,
+        focused: bool,
+        clip: Rect,
+        bg_cached: bool,
+    ) {
+        let radius = if win.maximized { 0 } else { WINDOW_RADIUS };
+        if !win.maximized {
+            surface.fill_rounded_rect(win.shadow_rect(), radius, self.theme.shadow);
+        }
+        surface.fill_rounded_rect(win.rect, radius, self.theme.win_bg);
 
         let title_rect = win.title_bar_rect();
         let title_bg = if focused {
@@ -1161,25 +1800,32 @@ impl Desktop {
         } else {
             self.theme.title_bg
         };
-        surface.fill_rounded_rect(
-            Rect::new(
-                title_rect.x + 1,
-                title_rect.y + 1,
-                title_rect.width - 2,
-                title_rect.height - 1,
-            ),
-            WINDOW_RADIUS.saturating_sub(1),
-            title_bg,
-        );
-        surface.fill_rect(
-            Rect::new(
-                title_rect.x + 1,
-                title_rect.y + 12,
-                title_rect.width - 2,
-                title_rect.height - 12,
-            ),
-            title_bg,
-        );
+        if win.maximized {
+            surface.fill_rect(
+                Rect::new(title_rect.x, title_rect.y, title_rect.width, title_rect.height - 1),
+                title_bg,
+            );
+        } else {
+            surface.fill_rounded_rect(
+                Rect::new(
+                    title_rect.x + 1,
+                    title_rect.y + 1,
+                    title_rect.width - 2,
+                    title_rect.height - 1,
+                ),
+                radius.saturating_sub(1),
+                title_bg,
+            );
+            surface.fill_rect(
+                Rect::new(
+                    title_rect.x + 1,
+                    title_rect.y + 12,
+                    title_rect.width - 2,
+                    title_rect.height - 12,
+                ),
+                title_bg,
+            );
+        }
         surface.fill_rect(
             Rect::new(
                 title_rect.x + 1,
@@ -1196,6 +1842,24 @@ impl Desktop {
             self.theme.title_text_muted
         };
         surface.draw_text(title_rect.x + 14, title_rect.y + 10, win.title, title_color, 1);
+
+        let min_rect = win.minimize_button_rect();
+        surface.fill_rounded_rect(min_rect, 4, self.theme.button_bg);
+        surface.stroke_rounded_rect(min_rect, 4, self.theme.button_border);
+        surface.fill_rect(
+            Rect::new(min_rect.x + 4, min_rect.y + 11, 8, 2),
+            self.theme.title_text,
+        );
+
+        let max_rect = win.maximize_button_rect();
+        surface.fill_rounded_rect(max_rect, 4, self.theme.button_bg);
+        surface.stroke_rounded_rect(max_rect, 4, self.theme.button_border);
+        if win.maximized {
+            surface.stroke_rect(Rect::new(max_rect.x + 5, max_rect.y + 3, 7, 7), 1, self.theme.title_text);
+            surface.stroke_rect(Rect::new(max_rect.x + 3, max_rect.y + 6, 7, 7), 1, self.theme.title_text);
+        } else {
+            surface.stroke_rect(Rect::new(max_rect.x + 4, max_rect.y + 4, 8, 8), 1, self.theme.title_text);
+        }
 
         let close_rect = win.close_button_rect();
         surface.fill_rounded_rect(close_rect, 4, Color::rgba(0xEF, 0x44, 0x44, 0x33));
@@ -1224,8 +1888,21 @@ impl Desktop {
                 WindowKind::SystemInfo => self.draw_sysinfo_content(surface, content),
                 WindowKind::Files => self.draw_files_content(surface, content),
                 WindowKind::Terminal => self.draw_terminal_content(surface, content, focused),
+                WindowKind::Settings => self.draw_settings_content(surface, content, bg_cached),
+                WindowKind::Notes => self.draw_notes_content(surface, content, focused),
             }
             surface.set_clip(clip);
+        }
+
+        if !win.maximized {
+            let grip = win.resize_grip_rect();
+            let gcol = if focused {
+                self.theme.accent
+            } else {
+                self.theme.win_border
+            };
+            surface.draw_line(grip.x + 3, grip.y + 11, grip.x + 11, grip.y + 3, gcol);
+            surface.draw_line(grip.x + 7, grip.y + 11, grip.x + 11, grip.y + 7, gcol);
         }
 
         let border_color = if focused {
@@ -1233,24 +1910,28 @@ impl Desktop {
         } else {
             self.theme.win_border
         };
-        surface.stroke_rounded_rect(win.rect, WINDOW_RADIUS, border_color);
+        if win.maximized {
+            surface.stroke_rect(win.rect, 1, border_color);
+        } else {
+            surface.stroke_rounded_rect(win.rect, radius, border_color);
+        }
     }
 
     fn draw_welcome_content(&self, surface: &mut Surface<'_>, content: Rect) {
         let x = content.x + 18;
         let y = content.y + 16;
-        surface.draw_text(x, y, "PulseOS Desktop", self.theme.panel_text, 2);
+        surface.draw_text(x, y, "PulseOS v0.4.0", self.theme.panel_text, 2);
         surface.draw_text(
             x,
             y + 26,
-            "mmap backbuffer + ustar initrd VFS.",
+            "8x16 font, resize, themes & cache.",
             self.theme.panel_muted,
             1,
         );
         surface.draw_text(
             x,
             y + 42,
-            "F1-F4 windows, Tab cycle, Wheel scroll.",
+            "Dbl-click title bar to maximize.",
             self.theme.cyan,
             1,
         );
@@ -1283,17 +1964,17 @@ impl Desktop {
         };
         surface.draw_text(grid_btn.x + 14, grid_btn.y + 10, grid_label, grid_color, 1);
 
-        let info_box = Rect::new(x, y + 128, content.width.saturating_sub(36), 44);
-        surface.fill_rounded_rect(info_box, 6, Color::rgb(0x13, 0x18, 0x22));
+        let info_box = Rect::new(x, y + 128, content.width.saturating_sub(36), 46);
+        surface.fill_rounded_rect(info_box, 6, self.theme.inset_bg);
         surface.stroke_rounded_rect(info_box, 6, self.theme.win_border);
         surface.draw_text(
             x + 12,
-            y + 139,
+            y + 140,
             "Kernel: ferrum-kernel v0.3.0",
             self.theme.amber,
             1,
         );
-        surface.draw_text(x + 12, y + 154, self.mode.label(), self.theme.panel_muted, 1);
+        surface.draw_text(x + 12, y + 155, self.mode.label(), self.theme.panel_muted, 1);
     }
 
     fn draw_sysinfo_content(&self, surface: &mut Surface<'_>, content: Rect) {
@@ -1342,14 +2023,21 @@ impl Desktop {
         surface.draw_text(x, y, line.as_str(), self.theme.panel_text, 1);
         y += 22;
 
-        let box_rect = Rect::new(x, y, content.width.saturating_sub(36), 40);
-        surface.fill_rounded_rect(box_rect, 6, Color::rgb(0x13, 0x18, 0x22));
+        let box_rect = Rect::new(x, y, content.width.saturating_sub(36), 44);
+        surface.fill_rounded_rect(box_rect, 6, self.theme.inset_bg);
         surface.stroke_rounded_rect(box_rect, 6, self.theme.win_border);
-        surface.draw_text(x + 12, y + 9, "Zero heap / #![no_std]", self.theme.mint, 1);
+        let mut tline = StackBuf::<40>::new();
+        let _ = write!(
+            tline,
+            "Theme: {}   Font: {}",
+            self.theme_kind.label(),
+            self.font_kind.label()
+        );
+        surface.draw_text(x + 12, y + 10, tline.as_str(), self.theme.mint, 1);
         surface.draw_text(
             x + 12,
-            y + 23,
-            "PAT WC fb + SYS_MMAP buffer",
+            y + 25,
+            "PAT WC fb + SYS_MMAP + initrd",
             self.theme.panel_muted,
             1,
         );
@@ -1357,7 +2045,7 @@ impl Desktop {
 
     fn draw_files_content(&self, surface: &mut Surface<'_>, content: Rect) {
         let header = Rect::new(content.x, content.y, content.width, FILE_HEADER_HEIGHT);
-        surface.fill_rect(header, Color::rgb(0x14, 0x19, 0x24));
+        surface.fill_rect(header, self.theme.win_header_bg);
         surface.fill_rect(
             Rect::new(content.x, content.y + FILE_HEADER_HEIGHT as i32 - 1, content.width, 1),
             self.theme.win_border,
@@ -1386,16 +2074,18 @@ impl Desktop {
         let body_h = content.height.saturating_sub(FILE_HEADER_HEIGHT);
 
         if self.files.viewing {
+            let lh = self.text_line_height();
             let mut y = body_y + 8;
-            let max_y = body_y + body_h as i32 - 10;
+            let max_y = body_y + body_h as i32 - lh as i32;
             let mut line_idx = 0usize;
             let text = &self.files.view_buf[..self.files.view_len];
             if text.is_empty() {
-                surface.draw_text(
+                surface.draw_text_font(
                     content.x + 12,
                     y,
                     "(empty or binary file)",
                     self.theme.panel_muted,
+                    self.font_kind,
                     1,
                 );
                 return;
@@ -1407,14 +2097,15 @@ impl Desktop {
                 }
                 if b == b'\n' {
                     if line_idx >= self.files.view_scroll && y <= max_y {
-                        surface.draw_text(
+                        surface.draw_text_font(
                             content.x + 12,
                             y,
                             cur.as_str(),
                             self.theme.panel_text,
+                            self.font_kind,
                             1,
                         );
-                        y += TERM_LINE_HEIGHT as i32;
+                        y += lh as i32;
                     }
                     cur.clear();
                     line_idx += 1;
@@ -1424,7 +2115,14 @@ impl Desktop {
                 }
             }
             if cur.len > 0 && line_idx >= self.files.view_scroll && y <= max_y {
-                surface.draw_text(content.x + 12, y, cur.as_str(), self.theme.panel_text, 1);
+                surface.draw_text_font(
+                    content.x + 12,
+                    y,
+                    cur.as_str(),
+                    self.theme.panel_text,
+                    self.font_kind,
+                    1,
+                );
             }
             return;
         }
@@ -1448,7 +2146,7 @@ impl Desktop {
             if row % 2 == 1 {
                 surface.fill_rect(
                     Rect::new(content.x, ry, content.width, FILE_ROW_HEIGHT),
-                    Color::rgba(255, 255, 255, 0x08),
+                    self.theme.row_alt,
                 );
             }
             let badge_color = if entry.is_dir() {
@@ -1457,15 +2155,15 @@ impl Desktop {
                 self.theme.mint
             };
             let badge = if entry.is_dir() { "DIR " } else { "FILE" };
-            surface.draw_text(content.x + 12, ry + 5, badge, badge_color, 1);
-            surface.draw_text(content.x + 54, ry + 5, entry.name_str(), self.theme.panel_text, 1);
+            surface.draw_text(content.x + 12, ry + 6, badge, badge_color, 1);
+            surface.draw_text(content.x + 54, ry + 6, entry.name_str(), self.theme.panel_text, 1);
             if !entry.is_dir() {
                 let mut sz = StackBuf::<20>::new();
                 let _ = write!(sz, "{} B", entry.size);
                 let sz_w = sz.as_str().len() as i32 * 8;
                 surface.draw_text(
                     content.x + content.width as i32 - sz_w - 14,
-                    ry + 5,
+                    ry + 6,
                     sz.as_str(),
                     self.theme.panel_muted,
                     1,
@@ -1475,36 +2173,204 @@ impl Desktop {
     }
 
     fn draw_terminal_content(&self, surface: &mut Surface<'_>, content: Rect, focused: bool) {
-        surface.fill_rect(content, Color::rgb(0x0F, 0x13, 0x1B));
-        let input_y = content.y + content.height as i32 - 22;
+        surface.fill_rect(content, self.theme.term_bg);
+        let lh = self.text_line_height();
+        let input_bar_h = lh + 10;
+        let input_y = content.y + content.height as i32 - input_bar_h as i32;
         surface.fill_rect(
-            Rect::new(content.x, input_y - 4, content.width, 1),
+            Rect::new(content.x, input_y - 2, content.width, 1),
             self.theme.win_border,
         );
 
         let body_h = (input_y - 6 - content.y).max(0) as u32;
-        let visible = (body_h / TERM_LINE_HEIGHT) as usize;
+        let visible = (body_h / lh) as usize;
         let end = self.terminal.line_count.saturating_sub(self.terminal.scroll);
         let start = end.saturating_sub(visible);
 
-        let mut y = content.y + 8;
+        let mut y = content.y + 6;
         for idx in start..end {
             let line = self.terminal.lines[idx].as_str();
             let color = if line.starts_with("> ") {
                 self.theme.cyan
             } else {
-                self.theme.panel_text
+                self.theme.term_text
             };
-            surface.draw_text(content.x + 12, y, line, color, 1);
-            y += TERM_LINE_HEIGHT as i32;
+            surface.draw_text_font(content.x + 12, y, line, color, self.font_kind, 1);
+            y += lh as i32;
         }
 
         let mut prompt = StackBuf::<{ TERM_INPUT_LEN + 4 }>::new();
         let _ = write!(prompt, "> {}", self.terminal.input.as_str());
+        let text_y = input_y + 4;
+        surface.draw_text_font(
+            content.x + 12,
+            text_y,
+            prompt.as_str(),
+            self.theme.mint,
+            self.font_kind,
+            1,
+        );
         if focused {
-            let _ = write!(prompt, "_");
+            let cursor_x = content.x + 12 + ((2 + self.terminal.cursor) as i32 * 8);
+            let cursor_y = text_y + self.font_kind.glyph_height() as i32 - 2;
+            surface.fill_rect(Rect::new(cursor_x, cursor_y, 8, 2), self.theme.mint);
         }
-        surface.draw_text(content.x + 12, input_y + 4, prompt.as_str(), self.theme.mint, 1);
+    }
+
+    fn draw_settings_content(&self, surface: &mut Surface<'_>, content: Rect, bg_cached: bool) {
+        let x = content.x + 18;
+        surface.draw_text(x, content.y + 18, "THEME", self.theme.amber, 1);
+        let kinds = [ThemeKind::PulseDark, ThemeKind::OceanDark, ThemeKind::PulseLight];
+        for (i, kind) in kinds.iter().enumerate() {
+            let btn = settings_theme_btn(content, i);
+            let active = self.theme_kind == *kind;
+            surface.fill_rounded_rect(
+                btn,
+                5,
+                if active {
+                    self.theme.accent
+                } else {
+                    self.theme.button_bg
+                },
+            );
+            surface.stroke_rounded_rect(
+                btn,
+                5,
+                if active {
+                    self.theme.accent
+                } else {
+                    self.theme.button_border
+                },
+            );
+            let col = if active {
+                Color::WHITE
+            } else {
+                self.theme.panel_text
+            };
+            surface.draw_text(btn.x + 18, btn.y + 9, kind.label(), col, 1);
+        }
+
+        surface.draw_text(x, content.y + 84, "FONT", self.theme.amber, 1);
+        let fonts = [FontKind::Tall8x16, FontKind::Small8x8];
+        for (i, fk) in fonts.iter().enumerate() {
+            let btn = settings_font_btn(content, i);
+            let active = self.font_kind == *fk;
+            surface.fill_rounded_rect(
+                btn,
+                5,
+                if active {
+                    self.theme.accent
+                } else {
+                    self.theme.button_bg
+                },
+            );
+            surface.stroke_rounded_rect(
+                btn,
+                5,
+                if active {
+                    self.theme.accent
+                } else {
+                    self.theme.button_border
+                },
+            );
+            let col = if active {
+                Color::WHITE
+            } else {
+                self.theme.panel_text
+            };
+            surface.draw_text(btn.x + 22, btn.y + 9, fk.label(), col, 1);
+        }
+
+        let grid_btn = settings_grid_btn(content);
+        surface.fill_rounded_rect(grid_btn, 5, self.theme.button_bg);
+        surface.stroke_rounded_rect(grid_btn, 5, self.theme.button_border);
+        surface.draw_text(
+            grid_btn.x + 14,
+            grid_btn.y + 9,
+            if self.show_grid { "Grid: ON" } else { "Grid: OFF" },
+            if self.show_grid {
+                self.theme.mint
+            } else {
+                self.theme.panel_muted
+            },
+            1,
+        );
+
+        let info = Rect::new(x, content.y + 156, content.width.saturating_sub(36), 44);
+        surface.fill_rounded_rect(info, 6, self.theme.inset_bg);
+        surface.stroke_rounded_rect(info, 6, self.theme.win_border);
+        surface.draw_text(
+            x + 12,
+            content.y + 167,
+            if bg_cached {
+                "Wallpaper cache: active (mmap)"
+            } else {
+                "Wallpaper cache: direct"
+            },
+            self.theme.cyan,
+            1,
+        );
+        surface.draw_text(
+            x + 12,
+            content.y + 182,
+            "PulseOS v0.4.0 / ferrum v0.3.0",
+            self.theme.panel_muted,
+            1,
+        );
+    }
+
+    fn draw_notes_content(&self, surface: &mut Surface<'_>, content: Rect, focused: bool) {
+        let header = Rect::new(content.x, content.y, content.width, FILE_HEADER_HEIGHT);
+        surface.fill_rect(header, self.theme.win_header_bg);
+        surface.fill_rect(
+            Rect::new(content.x, content.y + FILE_HEADER_HEIGHT as i32 - 1, content.width, 1),
+            self.theme.win_border,
+        );
+
+        let clear = notes_clear_btn(content);
+        surface.fill_rounded_rect(clear, 4, self.theme.button_bg);
+        surface.stroke_rounded_rect(clear, 4, self.theme.button_border);
+        surface.draw_text(clear.x + 10, clear.y + 7, "Clear", self.theme.panel_text, 1);
+
+        let load = notes_load_btn(content);
+        surface.fill_rounded_rect(load, 4, self.theme.button_bg);
+        surface.stroke_rounded_rect(load, 4, self.theme.button_border);
+        surface.draw_text(load.x + 10, load.y + 7, "Load", self.theme.panel_text, 1);
+
+        surface.draw_text(
+            load.x + load.width as i32 + 12,
+            content.y + 12,
+            "in-memory scratchpad",
+            self.theme.panel_muted,
+            1,
+        );
+
+        let lh = self.text_line_height();
+        let body_y = content.y + FILE_HEADER_HEIGHT as i32 + 8;
+        let max_y = content.y + content.height as i32 - lh as i32;
+        let mut r = 0usize;
+        while r < NOTES_LINES {
+            let y = body_y + r as i32 * lh as i32;
+            if y > max_y {
+                break;
+            }
+            surface.draw_text_font(
+                content.x + 12,
+                y,
+                self.notes.lines[r].as_str(),
+                self.theme.panel_text,
+                self.font_kind,
+                1,
+            );
+            if focused && r == self.notes.row {
+                let cx = content.x + 12 + self.notes.col as i32 * 8;
+                surface.fill_rect(
+                    Rect::new(cx, y, 2, self.font_kind.glyph_height()),
+                    self.theme.accent,
+                );
+            }
+            r += 1;
+        }
     }
 }
 
@@ -1533,6 +2399,26 @@ const fn files_back_btn(content: Rect) -> Rect {
     Rect::new(content.x + 10, content.y + 5, 52, 22)
 }
 
+const fn notes_clear_btn(content: Rect) -> Rect {
+    Rect::new(content.x + 10, content.y + 5, 60, 22)
+}
+
+const fn notes_load_btn(content: Rect) -> Rect {
+    Rect::new(content.x + 78, content.y + 5, 56, 22)
+}
+
+const fn settings_theme_btn(content: Rect, idx: usize) -> Rect {
+    Rect::new(content.x + 18 + idx as i32 * 112, content.y + 38, 100, 26)
+}
+
+const fn settings_font_btn(content: Rect, idx: usize) -> Rect {
+    Rect::new(content.x + 18 + idx as i32 * 102, content.y + 104, 90, 26)
+}
+
+const fn settings_grid_btn(content: Rect) -> Rect {
+    Rect::new(content.x + 224, content.y + 104, 114, 26)
+}
+
 const fn rect_contains(outer: Rect, inner: Rect) -> bool {
     if outer.is_empty() || inner.is_empty() {
         return false;
@@ -1543,7 +2429,10 @@ const fn rect_contains(outer: Rect, inner: Rect) -> bool {
         && inner.bottom() <= outer.bottom()
 }
 
-const fn window_opaque_covers(win_rect: Rect, clip: Rect) -> bool {
+const fn window_opaque_covers(win_rect: Rect, clip: Rect, maximized: bool) -> bool {
+    if maximized {
+        return rect_contains(win_rect, clip);
+    }
     let r = WINDOW_RADIUS;
     if win_rect.width <= r * 2 || win_rect.height <= r * 2 {
         return false;

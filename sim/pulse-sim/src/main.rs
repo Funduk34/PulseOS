@@ -11,10 +11,10 @@ const WIDTH: u32 = 1024;
 const HEIGHT: u32 = 640;
 const FRAME_MS: u64 = 16;
 
-const WELCOME_TXT: &[u8] = b"Welcome to PulseOS v0.3.0\n\nWin32 live preview mode.\nMock filesystem mirrors the ustar initrd layout.\n";
-const ABOUT_TXT: &[u8] = b"PulseOS v0.3.0\nArch   : x86_64 (no_std, zero external crates)\nKernel : ferrum-kernel v0.3.0\n";
-const ROADMAP_TXT: &[u8] = b"PulseOS Roadmap\n\n[x] v0.3 - mmap backbuffer, initrd VFS, Files, Terminal\n[ ] v0.4 - crisp 8x16 font, window resize & minimize\n[ ] v0.5 - multi-process apps, spawn/wait, IPC/shm\n";
-const SHORTCUTS_TXT: &[u8] = b"Shortcuts\n\nF1-F4 : Open windows\nTab   : Cycle focus\nWheel : Scroll Files / Terminal\nEsc   : Exit\n";
+const WELCOME_TXT: &[u8] = b"Welcome to PulseOS v0.4.0\n\nWin32 live preview mode.\nMock filesystem mirrors the ustar initrd layout.\n\nTry Settings (themes & 8x16 font) and Notes!\n";
+const ABOUT_TXT: &[u8] = b"PulseOS v0.4.0\nArch   : x86_64 (no_std, zero external crates)\nKernel : ferrum-kernel v0.3.0\n";
+const ROADMAP_TXT: &[u8] = b"PulseOS Roadmap\n\n[x] v0.3 - mmap backbuffer, initrd VFS, Files, Terminal\n[x] v0.4 - 8x16 font, resize/max/min, themes, Notes\n[ ] v0.5 - multi-process apps, spawn/wait, crash demo\n[ ] v0.6 - IPC/shm compositor, writable RAMFS\n";
+const SHORTCUTS_TXT: &[u8] = b"Shortcuts\n\nF1-F4   : Open Welcome/SysInfo/Files/Terminal\nDblClk  : Maximize / restore window\nUp/Down : Terminal command history\nTab     : Complete cmd/file or cycle focus\nCtrl+L  : Clear terminal\nWheel   : Scroll Files / Terminal\nEsc     : Exit\n";
 
 struct PreviewFs;
 
@@ -59,7 +59,7 @@ impl FsProvider for PreviewFs {
 
 fn main() -> ExitCode {
     let smoke_mode = env::args().skip(1).any(|arg| arg == "--smoke");
-    let mut window = match Win32Window::new("PulseOS Simulator v0.3.0", WIDTH, HEIGHT) {
+    let mut window = match Win32Window::new("PulseOS Simulator v0.4.0", WIDTH, HEIGHT) {
         Ok(win) => win,
         Err(err) => {
             eprintln!("pulse-sim error: {err}");
@@ -67,7 +67,9 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut backbuffer = vec![0u32; (WIDTH * HEIGHT) as usize];
+    let pixel_count = (WIDTH * HEIGHT) as usize;
+    let mut backbuffer = vec![0u32; pixel_count];
+    let mut wallpaper = vec![0u32; pixel_count];
     let mut dirty = DirtyRegions::<32>::with_size(WIDTH, HEIGHT);
     let mut events = Vec::new();
     let fs = PreviewFs;
@@ -80,7 +82,8 @@ fn main() -> ExitCode {
 
     while !window.is_closed() {
         let frame_start = Win32Window::ticks_ms();
-        let uptime_secs = frame_start.saturating_sub(start_ms) / 1000;
+        let elapsed_ms = frame_start.saturating_sub(start_ms);
+        desktop.set_time_ms(elapsed_ms, &mut dirty);
 
         events.clear();
         window.poll_events(&mut events);
@@ -96,11 +99,13 @@ fn main() -> ExitCode {
             }
         }
 
-        desktop.set_uptime_secs(uptime_secs, &mut dirty);
+        if desktop.take_bg_dirty() {
+            desktop.rebuild_wallpaper(&mut wallpaper);
+        }
 
         if !dirty.is_empty() {
             if let Some(mut surface) = Surface::new(&mut backbuffer, WIDTH, HEIGHT, WIDTH as usize) {
-                desktop.render_dirty(&mut surface, &dirty);
+                desktop.render_dirty_with_bg(&mut surface, &dirty, Some(&wallpaper));
             }
             for &region in dirty.as_slice() {
                 window.present(&backbuffer, WIDTH as usize, region);

@@ -1,5 +1,33 @@
 pub const GLYPH_WIDTH: u32 = 8;
 pub const GLYPH_HEIGHT: u32 = 8;
+pub const GLYPH_HEIGHT_16: u32 = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FontKind {
+    Small8x8,
+    #[default]
+    Tall8x16,
+}
+
+impl FontKind {
+    pub const fn glyph_width(self) -> u32 {
+        GLYPH_WIDTH
+    }
+
+    pub const fn glyph_height(self) -> u32 {
+        match self {
+            Self::Small8x8 => GLYPH_HEIGHT,
+            Self::Tall8x16 => GLYPH_HEIGHT_16,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small8x8 => "8x8",
+            Self::Tall8x16 => "8x16",
+        }
+    }
+}
 
 const FIRST_ASCII: u8 = 0x20;
 const LAST_ASCII: u8 = 0x7E;
@@ -114,11 +142,39 @@ pub fn glyph(ch: char) -> &'static [u8; 8] {
     }
 }
 
+pub fn glyph_8x16(ch: char) -> [u8; 16] {
+    let src = glyph(ch);
+    let mut out = [0u8; 16];
+    let mut r = 0usize;
+    while r < 8 {
+        let prev = if r > 0 { src[r - 1] } else { 0 };
+        let curr = src[r];
+        let next = if r + 1 < 8 { src[r + 1] } else { 0 };
+        out[r * 2] = curr;
+        out[r * 2 + 1] = if next == 0 {
+            if prev == 0 && curr.count_ones() <= 2 {
+                curr
+            } else {
+                0
+            }
+        } else {
+            curr & next
+        };
+        r += 1;
+    }
+    out
+}
+
 pub fn measure_text(text: &str, scale: u32) -> (u32, u32) {
+    measure_text_font(text, FontKind::Small8x8, scale)
+}
+
+pub fn measure_text_font(text: &str, font: FontKind, scale: u32) -> (u32, u32) {
     if text.is_empty() {
         return (0, 0);
     }
     let scale = scale.max(1);
+    let gh = font.glyph_height();
     let mut line_width = 0u32;
     let mut max_width = 0u32;
     let mut lines = 1u32;
@@ -136,5 +192,5 @@ pub fn measure_text(text: &str, scale: u32) -> (u32, u32) {
     if line_width > max_width {
         max_width = line_width;
     }
-    (max_width, lines.saturating_mul(GLYPH_HEIGHT.saturating_mul(scale)))
+    (max_width, lines.saturating_mul(gh.saturating_mul(scale)))
 }

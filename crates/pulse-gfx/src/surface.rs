@@ -1,7 +1,7 @@
 use pulse_abi::{DamageRect, FbInfo};
 
 use crate::color::Color;
-use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, glyph};
+use crate::font::{FontKind, GLYPH_HEIGHT, GLYPH_WIDTH, glyph, glyph_8x16};
 use crate::rect::Rect;
 
 pub trait DisplaySink {
@@ -399,18 +399,47 @@ impl<'a> Surface<'a> {
     }
 
     pub fn draw_char(&mut self, x: i32, y: i32, ch: char, color: Color, scale: u32) -> u32 {
+        self.draw_glyph_rows(x, y, glyph(ch), GLYPH_HEIGHT, color, scale)
+    }
+
+    pub fn draw_char_font(
+        &mut self,
+        x: i32,
+        y: i32,
+        ch: char,
+        color: Color,
+        font: FontKind,
+        scale: u32,
+    ) -> u32 {
+        match font {
+            FontKind::Small8x8 => self.draw_glyph_rows(x, y, glyph(ch), GLYPH_HEIGHT, color, scale),
+            FontKind::Tall8x16 => {
+                let rows = glyph_8x16(ch);
+                self.draw_glyph_rows(x, y, &rows, font.glyph_height(), color, scale)
+            }
+        }
+    }
+
+    fn draw_glyph_rows(
+        &mut self,
+        x: i32,
+        y: i32,
+        bitmap: &[u8],
+        height: u32,
+        color: Color,
+        scale: u32,
+    ) -> u32 {
         let scale = scale.max(1);
         let advance = GLYPH_WIDTH.saturating_mul(scale);
         let alpha = color.a();
         if alpha == 0 {
             return advance;
         }
-        let glyph_rect = Rect::new(x, y, advance, GLYPH_HEIGHT.saturating_mul(scale));
+        let glyph_rect = Rect::new(x, y, advance, height.saturating_mul(scale));
         let clipped = glyph_rect.intersect(self.clip);
         if clipped.is_empty() {
             return advance;
         }
-        let bitmap = glyph(ch);
         if scale == 1 {
             let col_start = (clipped.x - x) as u32;
             let col_end = col_start + clipped.width;
@@ -454,11 +483,23 @@ impl<'a> Surface<'a> {
     }
 
     pub fn draw_text(&mut self, x: i32, y: i32, text: &str, color: Color, scale: u32) -> (u32, u32) {
+        self.draw_text_font(x, y, text, color, FontKind::Small8x8, scale)
+    }
+
+    pub fn draw_text_font(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        color: Color,
+        font: FontKind,
+        scale: u32,
+    ) -> (u32, u32) {
         if text.is_empty() {
             return (0, 0);
         }
         let scale = scale.max(1);
-        let line_h = GLYPH_HEIGHT.saturating_mul(scale);
+        let line_h = font.glyph_height().saturating_mul(scale);
         let mut cursor_x = x;
         let mut cursor_y = y;
         let mut max_w = 0u32;
@@ -475,7 +516,7 @@ impl<'a> Surface<'a> {
                 cursor_y = cursor_y.saturating_add(line_h as i32);
                 lines = lines.saturating_add(1);
             } else {
-                let adv = self.draw_char(cursor_x, cursor_y, ch, color, scale);
+                let adv = self.draw_char_font(cursor_x, cursor_y, ch, color, font, scale);
                 cursor_x = cursor_x.saturating_add(adv as i32);
                 line_w = line_w.saturating_add(adv);
             }

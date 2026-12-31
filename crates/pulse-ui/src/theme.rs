@@ -1,5 +1,31 @@
 use pulse_gfx::Color;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeKind {
+    #[default]
+    PulseDark,
+    OceanDark,
+    PulseLight,
+}
+
+impl ThemeKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PulseDark => "Dark",
+            Self::OceanDark => "Ocean",
+            Self::PulseLight => "Light",
+        }
+    }
+
+    pub const fn theme(self) -> Theme {
+        match self {
+            Self::PulseDark => PULSE_DARK,
+            Self::OceanDark => OCEAN_DARK,
+            Self::PulseLight => PULSE_LIGHT,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
     pub bg_top: Color,
@@ -12,15 +38,20 @@ pub struct Theme {
     pub chip_bg: Color,
     pub chip_active: Color,
     pub win_bg: Color,
+    pub win_header_bg: Color,
     pub win_border: Color,
     pub win_border_active: Color,
     pub title_bg: Color,
     pub title_bg_active: Color,
     pub title_text: Color,
     pub title_text_muted: Color,
+    pub inset_bg: Color,
+    pub term_bg: Color,
+    pub term_text: Color,
     pub shadow: Color,
     pub button_bg: Color,
     pub button_border: Color,
+    pub row_alt: Color,
     pub accent: Color,
     pub cyan: Color,
     pub mint: Color,
@@ -41,15 +72,20 @@ pub const PULSE_DARK: Theme = Theme {
     chip_bg: Color::rgb(0x1C, 0x23, 0x32),
     chip_active: Color::rgb(0x28, 0x32, 0x47),
     win_bg: Color::rgb(0x1A, 0x20, 0x2C),
+    win_header_bg: Color::rgb(0x14, 0x19, 0x24),
     win_border: Color::rgb(0x2E, 0x38, 0x4C),
     win_border_active: Color::rgb(0xE0, 0x5A, 0x33),
     title_bg: Color::rgb(0x16, 0x1B, 0x26),
     title_bg_active: Color::rgb(0x22, 0x2A, 0x3A),
     title_text: Color::rgb(0xF1, 0xF5, 0xFA),
     title_text_muted: Color::rgb(0x8D, 0x9B, 0xB3),
+    inset_bg: Color::rgb(0x13, 0x18, 0x22),
+    term_bg: Color::rgb(0x0F, 0x13, 0x1B),
+    term_text: Color::rgb(0xEC, 0xF1, 0xF8),
     shadow: Color::rgba(0x00, 0x00, 0x00, 0x55),
     button_bg: Color::rgb(0x24, 0x2D, 0x3E),
     button_border: Color::rgb(0x3A, 0x47, 0x60),
+    row_alt: Color::rgba(0xFF, 0xFF, 0xFF, 0x08),
     accent: Color::rgb(0xE0, 0x5A, 0x33),
     cyan: Color::rgb(0x38, 0xBD, 0xF8),
     mint: Color::rgb(0x34, 0xD3, 0x99),
@@ -57,4 +93,72 @@ pub const PULSE_DARK: Theme = Theme {
     danger: Color::rgb(0xEF, 0x44, 0x44),
     cursor_fill: Color::rgb(0xF8, 0xFA, 0xFC),
     cursor_outline: Color::rgb(0x0B, 0x0E, 0x14),
+};
+
+pub const OCEAN_DARK: Theme = Theme {
+    bg_top: Color::rgb(0x07, 0x13, 0x20),
+    bg_bottom: Color::rgb(0x0D, 0x25, 0x3A),
+    grid_dot: Color::rgba(0x56, 0xB4, 0xE9, 0x28),
+    panel_bg: Color::rgb(0x09, 0x18, 0x27),
+    panel_border: Color::rgb(0x1F, 0x3C, 0x56),
+    panel_text: Color::rgb(0xE6, 0xF4, 0xFF),
+    panel_muted: Color::rgb(0x7B, 0xA3, 0xC2),
+    chip_bg: Color::rgb(0x10, 0x25, 0x38),
+    chip_active: Color::rgb(0x18, 0x36, 0x52),
+    win_bg: Color::rgb(0x0D, 0x1E, 0x2E),
+    win_header_bg: Color::rgb(0x0A, 0x17, 0x24),
+    win_border: Color::rgb(0x21, 0x42, 0x5E),
+    win_border_active: Color::rgb(0x38, 0xBD, 0xF8),
+    title_bg: Color::rgb(0x0B, 0x18, 0x26),
+    title_bg_active: Color::rgb(0x14, 0x2D, 0x44),
+    title_text: Color::rgb(0xEC, 0xF8, 0xFF),
+    title_text_muted: Color::rgb(0x7B, 0xA3, 0xC2),
+    inset_bg: Color::rgb(0x09, 0x15, 0x21),
+    term_bg: Color::rgb(0x07, 0x11, 0x1B),
+    term_text: Color::rgb(0xE2, 0xF4, 0xFF),
+    shadow: Color::rgba(0x00, 0x00, 0x00, 0x60),
+    button_bg: Color::rgb(0x15, 0x31, 0x4A),
+    button_border: Color::rgb(0x2B, 0x54, 0x78),
+    row_alt: Color::rgba(0x38, 0xBD, 0xF8, 0x0D),
+    accent: Color::rgb(0x0E, 0xA5, 0xE9),
+    cyan: Color::rgb(0x67, 0xE8, 0xF9),
+    mint: Color::rgb(0x2D, 0xD4, 0xBF),
+    amber: Color::rgb(0xFB, 0xBF, 0x24),
+    danger: Color::rgb(0xF8, 0x71, 0x71),
+    cursor_fill: Color::rgb(0xF0, 0xF9, 0xFF),
+    cursor_outline: Color::rgb(0x06, 0x0D, 0x14),
+};
+
+pub const PULSE_LIGHT: Theme = Theme {
+    bg_top: Color::rgb(0xE6, 0xEC, 0xF5),
+    bg_bottom: Color::rgb(0xCE, 0xD8, 0xE8),
+    grid_dot: Color::rgba(0x33, 0x41, 0x55, 0x28),
+    panel_bg: Color::rgb(0xF8, 0xFA, 0xFC),
+    panel_border: Color::rgb(0xCB, 0xD5, 0xE1),
+    panel_text: Color::rgb(0x0F, 0x17, 0x2A),
+    panel_muted: Color::rgb(0x47, 0x55, 0x69),
+    chip_bg: Color::rgb(0xE2, 0xE8, 0xF0),
+    chip_active: Color::rgb(0xFF, 0xED, 0xE7),
+    win_bg: Color::rgb(0xFF, 0xFF, 0xFF),
+    win_header_bg: Color::rgb(0xF1, 0xF5, 0xF9),
+    win_border: Color::rgb(0xCB, 0xD5, 0xE1),
+    win_border_active: Color::rgb(0xD9, 0x4E, 0x28),
+    title_bg: Color::rgb(0xF1, 0xF5, 0xF9),
+    title_bg_active: Color::rgb(0xE2, 0xE8, 0xF0),
+    title_text: Color::rgb(0x0F, 0x17, 0x2A),
+    title_text_muted: Color::rgb(0x64, 0x74, 0x8B),
+    inset_bg: Color::rgb(0xF1, 0xF5, 0xF9),
+    term_bg: Color::rgb(0x13, 0x18, 0x22),
+    term_text: Color::rgb(0xEC, 0xF1, 0xF8),
+    shadow: Color::rgba(0x0F, 0x17, 0x2A, 0x28),
+    button_bg: Color::rgb(0xE2, 0xE8, 0xF0),
+    button_border: Color::rgb(0x94, 0xA3, 0xB8),
+    row_alt: Color::rgba(0x0F, 0x17, 0x2A, 0x0A),
+    accent: Color::rgb(0xD9, 0x4E, 0x28),
+    cyan: Color::rgb(0x02, 0x84, 0xC7),
+    mint: Color::rgb(0x05, 0x96, 0x69),
+    amber: Color::rgb(0xB4, 0x53, 0x09),
+    danger: Color::rgb(0xDC, 0x26, 0x26),
+    cursor_fill: Color::rgb(0x0F, 0x17, 0x2A),
+    cursor_outline: Color::rgb(0xFF, 0xFF, 0xFF),
 };

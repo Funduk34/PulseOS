@@ -6,7 +6,10 @@ pub mod rect;
 pub mod surface;
 
 pub use color::Color;
-pub use font::{GLYPH_HEIGHT, GLYPH_WIDTH, glyph, measure_text};
+pub use font::{
+    FontKind, GLYPH_HEIGHT, GLYPH_HEIGHT_16, GLYPH_WIDTH, glyph, glyph_8x16, measure_text,
+    measure_text_font,
+};
 pub use pulse_abi::{DamageRect, FbInfo, PixelFormat};
 pub use rect::{DirtyRegions, Rect};
 pub use surface::{DisplaySink, Surface};
@@ -167,6 +170,20 @@ mod tests {
         let mut surface = Surface::new(&mut buf, 32, 16, 32).expect("valid surface");
         let (w, h) = surface.draw_text(2, 2, "Hi", Color::WHITE, 1);
         assert_eq!((w, h), (16, 8));
+        assert!(surface.pixels().iter().any(|&px| px == Color::WHITE.raw()));
+    }
+
+    #[test]
+    fn font_8x16_measure_and_draw() {
+        assert_eq!(measure_text_font("Pulse", FontKind::Tall8x16, 1), (40, 16));
+        assert_eq!(FontKind::Tall8x16.glyph_height(), 16);
+        let g = glyph_8x16('A');
+        assert!(g.iter().any(|&row| row != 0));
+
+        let mut buf = [Color::BLACK.raw(); 32 * 24];
+        let mut surface = Surface::new(&mut buf, 32, 24, 32).expect("valid surface");
+        let (w, h) = surface.draw_text_font(2, 2, "Hi", Color::WHITE, FontKind::Tall8x16, 1);
+        assert_eq!((w, h), (16, 16));
         assert!(surface.pixels().iter().any(|&px| px == Color::WHITE.raw()));
     }
 }

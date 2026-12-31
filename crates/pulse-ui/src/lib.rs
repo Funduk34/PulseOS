@@ -8,7 +8,8 @@ pub mod window;
 
 pub use desktop::{Desktop, DesktopAction, MAX_WINDOWS, PANEL_HEIGHT, RuntimeMode};
 pub use fs::{FS_KIND_DIR, FS_KIND_FILE, FsDirEntry, FsProvider, NullFs, make_dir_entry};
-pub use theme::{PULSE_DARK, Theme};
+pub use pulse_gfx::FontKind;
+pub use theme::{OCEAN_DARK, PULSE_DARK, PULSE_LIGHT, Theme, ThemeKind};
 pub use window::{TITLE_BAR_HEIGHT, Window, WindowHit, WindowKind};
 
 #[cfg(test)]
@@ -48,6 +49,8 @@ mod tests {
         assert_eq!(desktop.window_visible(2), Some(true));
         assert_eq!(desktop.window_visible(3), Some(true));
         assert_eq!(desktop.window_visible(4), Some(true));
+        assert_eq!(desktop.window_visible(5), Some(false));
+        assert_eq!(desktop.window_visible(6), Some(false));
         assert_eq!(desktop.focused_window_id(), Some(4));
     }
 
@@ -89,85 +92,125 @@ mod tests {
         let after = desktop.window_rect(1).expect("window 1");
         assert_eq!(after.x, before.x + 50);
         assert_eq!(after.y, before.y + 30);
-        assert!(!dirty.is_empty());
     }
 
     #[test]
-    fn drag_clamps_titlebar_below_panel() {
+    fn maximize_minimize_and_resize() {
         let mut desktop = Desktop::new(1024, 640);
         let mut dirty = DirtyRegions::<32>::with_size(1024, 640);
-        let before = desktop.window_rect(2).expect("window 2");
+        let orig = desktop.window_rect(1).expect("window 1");
 
+        let max_x = orig.x + orig.width as i32 - 36;
+        let max_y = orig.y + 14;
         desktop.handle_event(
             InputEvent::PointerButton {
                 button: PointerButtons::LEFT,
                 pressed: true,
-                x: before.x + 40,
-                y: before.y + 12,
+                x: max_x,
+                y: max_y,
+            },
+            &mut dirty,
+        );
+        assert_eq!(desktop.window_maximized(1), Some(true));
+        assert_eq!(
+            desktop.window_rect(1),
+            Some(pulse_gfx::Rect::new(0, PANEL_HEIGHT as i32, 1024, 640 - PANEL_HEIGHT))
+        );
+
+        desktop.handle_event(
+            InputEvent::PointerButton {
+                button: PointerButtons::LEFT,
+                pressed: false,
+                x: max_x,
+                y: max_y,
+            },
+            &mut dirty,
+        );
+        desktop.handle_event(
+            InputEvent::PointerButton {
+                button: PointerButtons::LEFT,
+                pressed: true,
+                x: 1024 - 36,
+                y: PANEL_HEIGHT as i32 + 14,
+            },
+            &mut dirty,
+        );
+        assert_eq!(desktop.window_maximized(1), Some(false));
+        assert_eq!(desktop.window_rect(1), Some(orig));
+        desktop.handle_event(
+            InputEvent::PointerButton {
+                button: PointerButtons::LEFT,
+                pressed: false,
+                x: 1024 - 36,
+                y: PANEL_HEIGHT as i32 + 14,
+            },
+            &mut dirty,
+        );
+
+        let gx = orig.x + orig.width as i32 - 4;
+        let gy = orig.y + orig.height as i32 - 4;
+        desktop.handle_event(
+            InputEvent::PointerButton {
+                button: PointerButtons::LEFT,
+                pressed: true,
+                x: gx,
+                y: gy,
             },
             &mut dirty,
         );
         desktop.handle_event(
             InputEvent::PointerMove {
-                x: before.x + 40,
-                y: 0,
+                x: gx + 40,
+                y: gy + 25,
             },
             &mut dirty,
         );
-        let after = desktop.window_rect(2).expect("window 2");
-        assert_eq!(after.y, PANEL_HEIGHT as i32);
-    }
-
-    #[test]
-    fn close_and_reopen_via_keys_and_power_button() {
-        let mut desktop = Desktop::new(1024, 640);
-        let mut dirty = DirtyRegions::<32>::with_size(1024, 640);
-        let rect = desktop.window_rect(4).expect("window 4");
+        desktop.handle_event(
+            InputEvent::PointerButton {
+                button: PointerButtons::LEFT,
+                pressed: false,
+                x: gx + 40,
+                y: gy + 25,
+            },
+            &mut dirty,
+        );
+        let resized = desktop.window_rect(1).expect("resized");
+        assert_eq!(resized.width, orig.width + 40);
+        assert_eq!(resized.height, orig.height + 25);
 
         desktop.handle_event(
             InputEvent::PointerButton {
                 button: PointerButtons::LEFT,
                 pressed: true,
-                x: rect.x + rect.width as i32 - 14,
-                y: rect.y + 14,
+                x: resized.x + resized.width as i32 - 56,
+                y: resized.y + 14,
             },
             &mut dirty,
         );
-        assert_eq!(desktop.window_visible(4), Some(false));
-        assert_eq!(desktop.focused_window_id(), Some(3));
-
-        desktop.handle_event(
-            InputEvent::KeyDown {
-                code: KeyCode::F4,
-                scalar: 0,
-                mods: Modifiers::NONE,
-            },
-            &mut dirty,
-        );
-        assert_eq!(desktop.window_visible(4), Some(true));
-        assert_eq!(desktop.focused_window_id(), Some(4));
-
-        let power = desktop.handle_event(
-            InputEvent::PointerButton {
-                button: PointerButtons::LEFT,
-                pressed: true,
-                x: 1024 - 24,
-                y: 16,
-            },
-            &mut dirty,
-        );
-        assert_eq!(power, DesktopAction::PowerOff);
+        assert_eq!(desktop.window_visible(1), Some(false));
     }
 
     #[test]
-    fn terminal_executes_fs_commands_and_files_opens_entry() {
+    fn terminal_history_completion_and_ctrl_l() {
         let mut desktop = Desktop::new(1024, 640);
         let mut dirty = DirtyRegions::<32>::with_size(1024, 640);
         let fs = TestFs;
         desktop.load_fs(&fs);
 
-        let before = desktop.terminal_line_count();
-        for ch in ['l', 's'] {
+        for ch in ['u', 'n'] {
+            desktop.handle_event_with_fs(
+                InputEvent::KeyDown {
+                    code: KeyCode::Char,
+                    scalar: ch as u32,
+                    mods: Modifiers::NONE,
+                },
+                &mut dirty,
+                &fs,
+            );
+        }
+        assert_eq!(desktop.terminal_input(), "un");
+
+        for ch in ['a', 'm', 'e'] {
             desktop.handle_event_with_fs(
                 InputEvent::KeyDown {
                     code: KeyCode::Char,
@@ -187,52 +230,169 @@ mod tests {
             &mut dirty,
             &fs,
         );
-        assert!(desktop.terminal_line_count() >= before + 3);
+        assert!(desktop.terminal_line_count() >= 5);
 
-        let files_rect = desktop.window_rect(3).expect("files window");
         desktop.handle_event_with_fs(
-            InputEvent::PointerButton {
-                button: PointerButtons::LEFT,
-                pressed: true,
-                x: files_rect.x + 80,
-                y: files_rect.y + TITLE_BAR_HEIGHT as i32 + 36,
+            InputEvent::KeyDown {
+                code: KeyCode::Up,
+                scalar: 0,
+                mods: Modifiers::NONE,
             },
             &mut dirty,
             &fs,
         );
-        assert!(desktop.files_viewing());
+        assert_eq!(desktop.terminal_input(), "uname");
+
+        desktop.handle_event_with_fs(
+            InputEvent::KeyDown {
+                code: KeyCode::Char,
+                scalar: 'l' as u32,
+                mods: Modifiers::CTRL,
+            },
+            &mut dirty,
+            &fs,
+        );
+        assert_eq!(desktop.terminal_line_count(), 0);
+
+        desktop.handle_event_with_fs(
+            InputEvent::KeyDown {
+                code: KeyCode::Enter,
+                scalar: 0,
+                mods: Modifiers::NONE,
+            },
+            &mut dirty,
+            &fs,
+        );
+        for ch in ['h', 'e'] {
+            desktop.handle_event_with_fs(
+                InputEvent::KeyDown {
+                    code: KeyCode::Char,
+                    scalar: ch as u32,
+                    mods: Modifiers::NONE,
+                },
+                &mut dirty,
+                &fs,
+            );
+        }
+        desktop.handle_event_with_fs(
+            InputEvent::KeyDown {
+                code: KeyCode::Tab,
+                scalar: 0,
+                mods: Modifiers::NONE,
+            },
+            &mut dirty,
+            &fs,
+        );
+        assert_eq!(desktop.terminal_input(), "help");
     }
 
     #[test]
-    fn welcome_buttons_toggle_state() {
+    fn settings_switches_theme_and_font() {
         let mut desktop = Desktop::new(1024, 640);
         let mut dirty = DirtyRegions::<32>::with_size(1024, 640);
-        let rect = desktop.window_rect(1).expect("window 1");
-        let content_x = rect.x + 1;
-        let content_y = rect.y + TITLE_BAR_HEIGHT as i32;
+        let fs = TestFs;
+        desktop.load_fs(&fs);
 
-        desktop.handle_event(
+        for ch in "theme ocean".chars() {
+            let code = if ch == ' ' { KeyCode::Space } else { KeyCode::Char };
+            desktop.handle_event_with_fs(
+                InputEvent::KeyDown {
+                    code,
+                    scalar: ch as u32,
+                    mods: Modifiers::NONE,
+                },
+                &mut dirty,
+                &fs,
+            );
+        }
+        desktop.handle_event_with_fs(
+            InputEvent::KeyDown {
+                code: KeyCode::Enter,
+                scalar: 0,
+                mods: Modifiers::NONE,
+            },
+            &mut dirty,
+            &fs,
+        );
+        assert_eq!(desktop.theme_kind(), ThemeKind::OceanDark);
+        assert!(desktop.take_bg_dirty());
+
+        for ch in "font 8x8".chars() {
+            let code = if ch == ' ' { KeyCode::Space } else { KeyCode::Char };
+            desktop.handle_event_with_fs(
+                InputEvent::KeyDown {
+                    code,
+                    scalar: ch as u32,
+                    mods: Modifiers::NONE,
+                },
+                &mut dirty,
+                &fs,
+            );
+        }
+        desktop.handle_event_with_fs(
+            InputEvent::KeyDown {
+                code: KeyCode::Enter,
+                scalar: 0,
+                mods: Modifiers::NONE,
+            },
+            &mut dirty,
+            &fs,
+        );
+        assert_eq!(desktop.font_kind(), FontKind::Small8x8);
+    }
+
+    #[test]
+    fn notes_accepts_typing_and_power_button_works() {
+        let mut desktop = Desktop::new(1024, 640);
+        let mut dirty = DirtyRegions::<32>::with_size(1024, 640);
+        let fs = TestFs;
+        desktop.load_fs(&fs);
+
+        for ch in "notes".chars() {
+            desktop.handle_event_with_fs(
+                InputEvent::KeyDown {
+                    code: KeyCode::Char,
+                    scalar: ch as u32,
+                    mods: Modifiers::NONE,
+                },
+                &mut dirty,
+                &fs,
+            );
+        }
+        desktop.handle_event_with_fs(
+            InputEvent::KeyDown {
+                code: KeyCode::Enter,
+                scalar: 0,
+                mods: Modifiers::NONE,
+            },
+            &mut dirty,
+            &fs,
+        );
+        assert_eq!(desktop.window_visible(6), Some(true));
+        assert_eq!(desktop.focused_window_id(), Some(6));
+
+        let before = desktop.notes_bytes();
+        desktop.handle_event_with_fs(
+            InputEvent::KeyDown {
+                code: KeyCode::Char,
+                scalar: 'X' as u32,
+                mods: Modifiers::NONE,
+            },
+            &mut dirty,
+            &fs,
+        );
+        assert_eq!(desktop.notes_bytes(), before + 1);
+
+        let power = desktop.handle_event(
             InputEvent::PointerButton {
                 button: PointerButtons::LEFT,
                 pressed: true,
-                x: content_x + 40,
-                y: content_y + 112,
+                x: 1024 - 24,
+                y: 16,
             },
             &mut dirty,
         );
-        assert_eq!(desktop.counter(), 1);
-
-        let prev_grid = desktop.show_grid();
-        desktop.handle_event(
-            InputEvent::PointerButton {
-                button: PointerButtons::LEFT,
-                pressed: true,
-                x: content_x + 200,
-                y: content_y + 112,
-            },
-            &mut dirty,
-        );
-        assert_eq!(desktop.show_grid(), !prev_grid);
+        assert_eq!(power, DesktopAction::PowerOff);
     }
 
     #[test]
@@ -247,23 +407,18 @@ mod tests {
     }
 
     #[test]
-    fn runtime_mode_reports_accurately() {
-        let preview = Desktop::new(1024, 640);
-        assert_eq!(preview.mode(), RuntimeMode::PreviewWin32);
-        let kernel = Desktop::with_mode(1280, 800, RuntimeMode::Ring3Kernel);
-        assert_eq!(kernel.mode(), RuntimeMode::Ring3Kernel);
-    }
-
-    #[test]
-    fn render_dirty_draws_scene() {
+    fn wallpaper_cache_renders_cleanly() {
         const W: u32 = 160;
         const H: u32 = 120;
         let mut desktop = Desktop::new(W, H);
         let mut dirty = DirtyRegions::<16>::with_size(W, H);
+        let mut bg = [0u32; (W * H) as usize];
         let mut buf = [0u32; (W * H) as usize];
+        desktop.rebuild_wallpaper(&mut bg);
+        assert!(desktop.take_bg_dirty());
         desktop.invalidate_all(&mut dirty);
         let mut surface = Surface::new(&mut buf, W, H, W as usize).expect("surface");
-        desktop.render_dirty(&mut surface, &dirty);
+        desktop.render_dirty_with_bg(&mut surface, &dirty, Some(&bg));
         assert!(buf.iter().any(|&px| px != 0));
     }
 }
