@@ -5,7 +5,7 @@ pub mod desktop;
 pub mod theme;
 pub mod window;
 
-pub use desktop::{Desktop, DesktopAction, MAX_WINDOWS, PANEL_HEIGHT};
+pub use desktop::{Desktop, DesktopAction, MAX_WINDOWS, PANEL_HEIGHT, RuntimeMode};
 pub use theme::{PULSE_DARK, Theme};
 pub use window::{TITLE_BAR_HEIGHT, Window, WindowHit, WindowKind};
 
@@ -186,5 +186,17 @@ mod tests {
         let area = dirty.total_area();
         assert!(area > 0);
         assert!(area < sysinfo.area() / 8);
+    }
+
+    #[test]
+    fn runtime_mode_reports_accurately() {
+        let preview = Desktop::new(1024, 640);
+        assert_eq!(preview.mode(), RuntimeMode::PreviewWin32);
+        let kernel = Desktop::with_mode(1280, 800, RuntimeMode::Ring3Kernel);
+        assert_eq!(kernel.mode(), RuntimeMode::Ring3Kernel);
+        assert_ne!(
+            RuntimeMode::PreviewWin32.label(),
+            RuntimeMode::Ring3Kernel.label()
+        );
     }
 }

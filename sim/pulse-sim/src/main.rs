@@ -4,7 +4,7 @@ use std::env;
 use std::process::ExitCode;
 
 use pulse_gfx::{DirtyRegions, DisplaySink, Surface};
-use pulse_ui::{Desktop, DesktopAction};
+use pulse_ui::{Desktop, DesktopAction, RuntimeMode};
 use win32::Win32Window;
 
 const WIDTH: u32 = 1024;
@@ -24,7 +24,7 @@ fn main() -> ExitCode {
     let mut backbuffer = vec![0u32; (WIDTH * HEIGHT) as usize];
     let mut dirty = DirtyRegions::<32>::with_size(WIDTH, HEIGHT);
     let mut events = Vec::new();
-    let mut desktop = Desktop::new(WIDTH, HEIGHT);
+    let mut desktop = Desktop::with_mode(WIDTH, HEIGHT, RuntimeMode::PreviewWin32);
     let start_ms = Win32Window::ticks_ms();
     let mut rendered_frames = 0u64;
 

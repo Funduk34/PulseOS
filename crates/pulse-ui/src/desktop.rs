@@ -30,6 +30,21 @@ pub enum DesktopAction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeMode {
+    PreviewWin32,
+    Ring3Kernel,
+}
+
+impl RuntimeMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PreviewWin32 => "Mode: Win32 live preview",
+            Self::Ring3Kernel => "Mode: Ring 3 (isolated CR3)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DragState {
     win_idx: usize,
     offset_x: i32,
@@ -75,6 +90,7 @@ impl<const N: usize> Write for StackBuf<N> {
 pub struct Desktop {
     width: u32,
     height: u32,
+    mode: RuntimeMode,
     theme: Theme,
     windows: [Option<Window>; MAX_WINDOWS],
     z_order: [usize; MAX_WINDOWS],
@@ -93,9 +109,14 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn new(width: u32, height: u32) -> Self {
+        Self::with_mode(width, height, RuntimeMode::PreviewWin32)
+    }
+
+    pub fn with_mode(width: u32, height: u32, mode: RuntimeMode) -> Self {
         let mut desktop = Self {
             width,
             height,
+            mode,
             theme: PULSE_DARK,
             windows: [None; MAX_WINDOWS],
             z_order: [0; MAX_WINDOWS],
@@ -126,6 +147,10 @@ impl Desktop {
 
     pub const fn height(&self) -> u32 {
         self.height
+    }
+
+    pub const fn mode(&self) -> RuntimeMode {
+        self.mode
     }
 
     pub const fn pointer(&self) -> (i32, i32) {
@@ -573,7 +598,7 @@ impl Desktop {
 
         surface.fill_rounded_rect(Rect::new(12, 8, 18, 18), 5, self.theme.accent);
         surface.draw_text(38, 8, "PulseOS", self.theme.panel_text, 1);
-        surface.draw_text(38, 19, "desktop v0.1", self.theme.panel_muted, 1);
+        surface.draw_text(38, 19, "desktop v0.2", self.theme.panel_muted, 1);
 
         for idx in 0..self.window_count {
             if let Some(win) = self.windows[idx].as_ref() {
@@ -756,8 +781,8 @@ impl Desktop {
             6,
             self.theme.win_border,
         );
-        surface.draw_text(x + 14, y + 162, "Kernel target: ferrum-kernel v0.2", self.theme.amber, 1);
-        surface.draw_text(x + 14, y + 178, "Mode: Win32 live preview", self.theme.panel_muted, 1);
+        surface.draw_text(x + 14, y + 162, "Kernel: ferrum-kernel v0.2.0", self.theme.amber, 1);
+        surface.draw_text(x + 14, y + 178, self.mode.label(), self.theme.panel_muted, 1);
     }
 
     fn draw_sysinfo_content(&self, surface: &mut Surface<'_>, content: Rect) {

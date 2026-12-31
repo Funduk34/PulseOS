@@ -7,16 +7,23 @@ use std::process::{Command, ExitCode};
 
 const KERNEL_DIR_ENV: &str = "FERRUM_KERNEL_DIR";
 const USER_TARGET: &str = "x86_64-unknown-none";
+const QEMU_DEFAULT_PATH: &str = r"C:\Program Files\qemu\qemu-system-x86_64.exe";
+const OVMF_DEFAULT_PATH: &str = r"C:\Program Files\qemu\share\edk2-x86_64-code.fd";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    let release = args.iter().skip(1).any(|arg| arg == "--release");
     let result = match args.first().map(String::as_str) {
-        Some("check") => run_check(),
-        Some("build") => run_build(),
-        Some("stage") => run_stage(),
-        Some("sim") => run_sim(&args[1..]),
+        Some("check") => run_check(release),
+        Some("build") => run_build(release),
+        Some("stage") => run_stage(release).map(|_| ()),
+        Some("run") => run_qemu(release),
+        Some("sim") => {
+            let extra: Vec<String> = args[1..].to_vec();
+            run_sim(&extra)
+        }
         _ => {
-            eprintln!("usage: cargo xtask <check|build|stage|sim>");
+            eprintln!("usage: cargo xtask <check|build|stage|run|sim> [--release]");
             Ok(())
         }
     };
@@ -37,10 +44,14 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn desktop_elf_path(root: &Path) -> PathBuf {
+fn profile_dir(release: bool) -> &'static str {
+    if release { "release" } else { "debug" }
+}
+
+fn desktop_elf_path(root: &Path, release: bool) -> PathBuf {
     root.join("target")
         .join(USER_TARGET)
-        .join("debug")
+        .join(profile_dir(release))
         .join("desktop")
 }
 
@@ -92,15 +103,16 @@ fn run_cargo(root: &Path, args: &[&str], label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_desktop_elf(root: &Path) -> Result<PathBuf, String> {
-    let elf_path = desktop_elf_path(root);
+fn validate_desktop_elf(root: &Path, release: bool) -> Result<PathBuf, String> {
+    let elf_path = desktop_elf_path(root, release);
     let bytes = fs::read(&elf_path)
         .map_err(|e| format!("failed to read {}: {e}", elf_path.display()))?;
     let report = elf::validate_elf64(&bytes)
         .map_err(|e| format!("invalid desktop ELF64 ({}): {e}", elf_path.display()))?;
 
     println!(
-        "elf64 ok: {} ({} bytes, entry={:#x}, segments={})",
+        "elf64 ok [{}]: {} ({} bytes, entry={:#x}, segments={})",
+        profile_dir(release),
         elf_path.display(),
         report.file_size,
         report.entry,
@@ -121,43 +133,70 @@ fn validate_desktop_elf(root: &Path) -> Result<PathBuf, String> {
     Ok(elf_path)
 }
 
-fn build_target_crates(root: &Path) -> Result<(), String> {
-    run_cargo(
-        root,
-        &[
-            "build",
-            "-p",
-            "pulse-abi",
-            "-p",
-            "pulse-gfx",
-            "-p",
-            "pulse-ui",
-            "-p",
-            "pulse-rt",
-            "-p",
-            "desktop",
-            "--target",
-            USER_TARGET,
-        ],
-        "os crates and desktop target build",
-    )
+fn build_target_crates(root: &Path, release: bool) -> Result<(), String> {
+    let mut args = vec![
+        "build",
+        "-p",
+        "pulse-abi",
+        "-p",
+        "pulse-gfx",
+        "-p",
+        "pulse-ui",
+        "-p",
+        "pulse-rt",
+        "-p",
+        "desktop",
+        "--target",
+        USER_TARGET,
+    ];
+    if release {
+        args.push("--release");
+    }
+    run_cargo(root, &args, "os crates and desktop target build")
 }
 
-fn run_build() -> Result<(), String> {
+fn run_build(release: bool) -> Result<(), String> {
     let root = workspace_root();
-    build_target_crates(&root)?;
-    let _ = validate_desktop_elf(&root)?;
-    run_cargo(&root, &["build", "-p", "pulse-sim"], "pulse-sim build")?;
+    build_target_crates(&root, release)?;
+    let _ = validate_desktop_elf(&root, release)?;
+    let mut sim_args = vec!["build", "-p", "pulse-sim"];
+    if release {
+        sim_args.push("--release");
+    }
+    run_cargo(&root, &sim_args, "pulse-sim build")?;
     let kernel_dir = resolve_ferrum_kernel_dir(&root)?;
     println!("ferrum-kernel: {}", kernel_dir.display());
-    println!("build ok");
+    println!("build ok [{}]", profile_dir(release));
     Ok(())
 }
 
-fn run_stage() -> Result<(), String> {
+fn resolve_kernel_bin(kernel_dir: &Path, release: bool) -> Option<PathBuf> {
+    if release {
+        let rel_path = kernel_dir
+            .join("target")
+            .join(USER_TARGET)
+            .join("release")
+            .join("kernel");
+        if rel_path.is_file() {
+            return Some(rel_path);
+        }
+    }
+    let dbg_path = kernel_dir
+        .join("target")
+        .join(USER_TARGET)
+        .join("debug")
+        .join("kernel");
+    if dbg_path.is_file() {
+        Some(dbg_path)
+    } else {
+        None
+    }
+}
+
+fn run_stage(release: bool) -> Result<PathBuf, String> {
     let root = workspace_root();
-    build_target_crates(&root)?;
-    let desktop_path = validate_desktop_elf(&root)?;
+    build_target_crates(&root, release)?;
+    let desktop_path = validate_desktop_elf(&root, release)?;
     let kernel_dir = resolve_ferrum_kernel_dir(&root)?;
 
     let esp_dir = root.join("target").join("esp");
@@ -172,19 +211,14 @@ fn run_stage() -> Result<(), String> {
     fs::copy(&desktop_path, boot_dir.join("desktop"))
         .map_err(|e| format!("failed to copy desktop elf: {e}"))?;
 
-    let kernel_bin = kernel_dir
-        .join("target")
-        .join(USER_TARGET)
-        .join("debug")
-        .join("kernel");
-    if kernel_bin.is_file() {
+    if let Some(kernel_bin) = resolve_kernel_bin(&kernel_dir, release) {
         fs::copy(&kernel_bin, boot_dir.join("kernel"))
             .map_err(|e| format!("failed to copy kernel binary: {e}"))?;
-        println!("staged kernel: {}", boot_dir.join("kernel").display());
+        println!("staged kernel:  {}", kernel_bin.display());
     } else {
         println!(
-            "note: prebuilt kernel not found at {} (build ferrum-kernel first to copy it)",
-            kernel_bin.display()
+            "note: prebuilt kernel not found in {} (build ferrum-kernel first)",
+            kernel_dir.display()
         );
     }
 
@@ -192,7 +226,7 @@ fn run_stage() -> Result<(), String> {
     if limine_efi.is_file() {
         fs::copy(&limine_efi, efi_boot_dir.join("BOOTX64.EFI"))
             .map_err(|e| format!("failed to copy BOOTX64.EFI: {e}"))?;
-        println!("staged efi:    {}", efi_boot_dir.join("BOOTX64.EFI").display());
+        println!("staged efi:     {}", efi_boot_dir.join("BOOTX64.EFI").display());
     } else {
         println!(
             "note: BOOTX64.EFI not found at {} (run cargo xtask build in ferrum-kernel to fetch it)",
@@ -202,11 +236,64 @@ fn run_stage() -> Result<(), String> {
 
     println!("staged desktop: {}", boot_dir.join("desktop").display());
     println!("staged esp:     {}", esp_dir.display());
-    println!("stage ok");
+    println!("stage ok [{}]", profile_dir(release));
+    Ok(esp_dir)
+}
+
+fn find_qemu() -> PathBuf {
+    let default = PathBuf::from(QEMU_DEFAULT_PATH);
+    if default.exists() {
+        default
+    } else {
+        PathBuf::from("qemu-system-x86_64")
+    }
+}
+
+fn run_qemu(release: bool) -> Result<(), String> {
+    let root = workspace_root();
+    let esp_dir = run_stage(release)?;
+    for rel in ["boot/kernel", "boot/desktop", "EFI/BOOT/BOOTX64.EFI"] {
+        let path = esp_dir.join(rel);
+        if !path.is_file() {
+            return Err(format!("missing staged boot file: {}", path.display()));
+        }
+    }
+    let ovmf = PathBuf::from(OVMF_DEFAULT_PATH);
+    if !ovmf.exists() {
+        return Err(format!("OVMF firmware not found at {}", ovmf.display()));
+    }
+
+    let pflash_arg = format!("if=pflash,format=raw,readonly=on,file={}", ovmf.display());
+    let drive_arg = "format=raw,file=fat:rw:target/esp";
+
+    let status = Command::new(find_qemu())
+        .current_dir(&root)
+        .args([
+            "-M",
+            "q35",
+            "-m",
+            "256M",
+            "-cpu",
+            "max",
+            "-serial",
+            "stdio",
+            "-no-reboot",
+            "-drive",
+        ])
+        .arg(pflash_arg)
+        .arg("-drive")
+        .arg(drive_arg)
+        .status()
+        .map_err(|e| format!("failed to start qemu: {e}"))?;
+
+    if !status.success() {
+        return Err(format!("qemu exited with status {status}"));
+    }
+
     Ok(())
 }
 
-fn run_check() -> Result<(), String> {
+fn run_check(release: bool) -> Result<(), String> {
     let root = workspace_root();
     run_cargo(
         &root,
@@ -225,21 +312,36 @@ fn run_check() -> Result<(), String> {
         ],
         "workspace host tests",
     )?;
-    build_target_crates(&root)?;
-    let _ = validate_desktop_elf(&root)?;
-    run_cargo(&root, &["check", "-p", "pulse-sim"], "pulse-sim check")?;
+    build_target_crates(&root, release)?;
+    let _ = validate_desktop_elf(&root, release)?;
+    let mut sim_args = vec!["check", "-p", "pulse-sim"];
+    if release {
+        sim_args.push("--release");
+    }
+    run_cargo(&root, &sim_args, "pulse-sim check")?;
     let kernel_dir = resolve_ferrum_kernel_dir(&root)?;
     println!("ferrum-kernel: {}", kernel_dir.display());
-    println!("check ok");
+    println!("check ok [{}]", profile_dir(release));
     Ok(())
 }
 
 fn run_sim(extra_args: &[String]) -> Result<(), String> {
     let root = workspace_root();
+    let mut release = false;
+    let mut pass_args = Vec::new();
+    for arg in extra_args {
+        if arg == "--release" {
+            release = true;
+        } else {
+            pass_args.push(arg.as_str());
+        }
+    }
     let mut cmd = Command::new(cargo_bin());
-    cmd.current_dir(&root)
-        .args(["run", "-p", "pulse-sim", "--"]);
-    cmd.args(extra_args);
+    cmd.current_dir(&root).args(["run", "-p", "pulse-sim"]);
+    if release {
+        cmd.arg("--release");
+    }
+    cmd.arg("--").args(pass_args);
     let status = cmd
         .status()
         .map_err(|e| format!("failed to start pulse-sim: {e}"))?;

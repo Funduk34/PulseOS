@@ -7,7 +7,7 @@ use core::panic::PanicInfo;
 
 use pulse_gfx::{DirtyRegions, Surface};
 use pulse_rt::DebugConsole;
-use pulse_ui::{Desktop, DesktopAction};
+use pulse_ui::{Desktop, DesktopAction, RuntimeMode};
 
 const MAX_WIDTH: usize = 1280;
 const MAX_HEIGHT: usize = 800;
@@ -39,7 +39,7 @@ pub extern "C" fn _start() -> ! {
     let stride = width as usize;
     let pixels = unsafe { &mut *BACKBUFFER.0.get() };
 
-    let mut desktop = Desktop::new(width, height);
+    let mut desktop = Desktop::with_mode(width, height, RuntimeMode::Ring3Kernel);
     let mut dirty = DirtyRegions::<32>::with_size(width, height);
     desktop.invalidate_all(&mut dirty);
 
