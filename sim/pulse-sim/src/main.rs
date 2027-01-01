@@ -17,9 +17,9 @@ const WIDTH: u32 = 1024;
 const HEIGHT: u32 = 640;
 const FRAME_MS: u64 = 16;
 
-const WELCOME_TXT: &[u8] = b"Welcome to PulseOS v0.5.0\n\nWin32 live preview mode.\nMock filesystem and processes mirror ferrum-kernel v0.4.0.\n\nTry Task Manager and 'run crash_test' in Terminal!\n";
-const ABOUT_TXT: &[u8] = b"PulseOS v0.5.0\nArch   : x86_64 (no_std, zero external crates)\nKernel : ferrum-kernel v0.4.0 (PCB, swapgs, spawn, RTC)\nApps   : desktop, hello, crash_test, bench\n";
-const ROADMAP_TXT: &[u8] = b"PulseOS Roadmap\n\n[x] v0.3 - mmap backbuffer, initrd VFS, Files, Terminal\n[x] v0.4 - 8x16 font, resize/max/min, themes, Notes\n[x] v0.5 - multi-process apps, Task Manager, RTC, crash demo\n[ ] v0.6 - IPC/shm compositor, writable RAMFS\n";
+const WELCOME_TXT: &[u8] = b"Welcome to PulseOS v1.0.0\n\nWin32 live preview mode.\nMock RAMFS, IPC/SHM, and processes mirror ferrum-kernel v1.0.0.\n\nTry Task Manager (Shm / Crash), Notes Save, and Terminal!\n";
+const ABOUT_TXT: &[u8] = b"PulseOS v1.0.0\nArch   : x86_64 (no_std, zero external crates)\nKernel : ferrum-kernel v1.0.0 (frozen ABI)\nApps   : desktop, hello, crash_test, bench, shm_client\n";
+const ROADMAP_TXT: &[u8] = b"PulseOS Milestones\n\n[x] v0.1 - pulse-abi, pulse-gfx, pulse-ui, ELF64\n[x] v0.2 - targeted redraw, culling, release LTO\n[x] v0.3 - mmap backbuffer, initrd VFS, Files, Terminal\n[x] v0.4 - 8x16 font, resize/max/min, themes, Notes\n[x] v0.5 - multi-process apps, Task Manager, RTC, crash demo\n[x] v1.0 - batch present, RAMFS overlay, IPC/SHM client\n";
 const SHORTCUTS_TXT: &[u8] = b"Shortcuts\n\nF1-F4   : Open Welcome/SysInfo/Files/Terminal\nDblClk  : Maximize / restore window\nUp/Down : Terminal command history\nTab     : Complete cmd/file or cycle focus\nCtrl+L  : Clear terminal\nWheel   : Scroll Files / Terminal\nEsc     : Exit\n";
 
 struct MockProc {
@@ -396,7 +396,7 @@ impl FsProvider for PreviewFs {
 
 fn main() -> ExitCode {
     let smoke_mode = env::args().skip(1).any(|arg| arg == "--smoke");
-    let mut window = match Win32Window::new("PulseOS Simulator v0.5.0", WIDTH, HEIGHT) {
+    let mut window = match Win32Window::new("PulseOS Simulator v1.0.0", WIDTH, HEIGHT) {
         Ok(win) => win,
         Err(err) => {
             eprintln!("pulse-sim error: {err}");

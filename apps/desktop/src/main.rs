@@ -199,7 +199,7 @@ impl ProcProvider for KernelProcs {
 #[unsafe(link_section = ".text._start")]
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    pulse_rt::write_str("pulse desktop v0.5 starting\n");
+    pulse_rt::write_str("pulse desktop v1.0.0 starting\n");
 
     let info = match pulse_rt::fb_info() {
         Some(fb) => fb,

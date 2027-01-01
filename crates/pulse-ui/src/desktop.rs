@@ -306,7 +306,7 @@ impl TerminalState {
             history_len: 0,
             history_idx: None,
         };
-        term.push_line("PulseOS v0.5.0 terminal");
+        term.push_line("PulseOS v1.0.0 terminal");
         term.push_line("Type 'help' for commands.");
         term
     }
@@ -2233,8 +2233,8 @@ impl Desktop {
         } else if cmd == "clear" {
             self.terminal.clear();
         } else if cmd == "uname" || cmd == "about" {
-            self.terminal.push_line("PulseOS v0.5.0 (x86_64 no_std)");
-            self.terminal.push_line("Kernel: ferrum-kernel v0.4.0");
+            self.terminal.push_line("PulseOS v1.0.0 (x86_64 no_std)");
+            self.terminal.push_line("Kernel: ferrum-kernel v1.0.0");
             self.terminal.push_line(self.mode.label());
         } else if cmd == "date" {
             match procs.wallclock() {
@@ -2423,7 +2423,7 @@ impl Desktop {
 
         surface.fill_rounded_rect(Rect::new(12, 8, 18, 18), 5, self.theme.accent);
         surface.draw_text(38, 8, "PulseOS", self.theme.panel_text, 1);
-        surface.draw_text(38, 19, "desktop v0.5", self.theme.panel_muted, 1);
+        surface.draw_text(38, 19, "desktop v1.0", self.theme.panel_muted, 1);
 
         for idx in 0..self.window_count {
             if let Some(win) = self.windows[idx].as_ref() {
@@ -2626,18 +2626,18 @@ impl Desktop {
     fn draw_welcome_content(&self, surface: &mut Surface<'_>, content: Rect) {
         let x = content.x + 18;
         let y = content.y + 16;
-        surface.draw_text(x, y, "PulseOS v0.5.0", self.theme.panel_text, 2);
+        surface.draw_text(x, y, "PulseOS v1.0.0", self.theme.panel_text, 2);
         surface.draw_text(
             x,
             y + 26,
-            "Multi-process ELF64 & Task Manager.",
+            "IPC/SHM, RAMFS & multi-process.",
             self.theme.panel_muted,
             1,
         );
         surface.draw_text(
             x,
             y + 42,
-            "Try: run crash_test in Terminal!",
+            "Try Task Manager: Shm & Crash!",
             self.theme.cyan,
             1,
         );
@@ -2676,7 +2676,7 @@ impl Desktop {
         surface.draw_text(
             x + 12,
             y + 140,
-            "Kernel: ferrum-kernel v0.4.0",
+            "Kernel: ferrum-kernel v1.0.0",
             self.theme.amber,
             1,
         );
@@ -2751,7 +2751,7 @@ impl Desktop {
         surface.draw_text(
             x + 12,
             y + 25,
-            "PAT WC fb + SYS_MMAP + initrd",
+            "batch fb + SHM/IPC + RAMFS",
             self.theme.panel_muted,
             1,
         );
@@ -3030,7 +3030,7 @@ impl Desktop {
         surface.draw_text(
             x + 12,
             content.y + 182,
-            "PulseOS v0.5.0 / ferrum v0.4.0",
+            "PulseOS v1.0.0 / ferrum v1.0.0",
             self.theme.panel_muted,
             1,
         );

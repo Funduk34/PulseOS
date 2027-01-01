@@ -433,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_constants_and_structs_match_ferrum_v0_4() {
+    fn abi_constants_and_structs_match_ferrum_v1_0() {
         assert_eq!(SYS_READ, 0);
         assert_eq!(SYS_WRITE, 1);
         assert_eq!(SYS_OPEN, 2);
