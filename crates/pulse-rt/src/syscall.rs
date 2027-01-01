@@ -1,6 +1,8 @@
 use core::fmt::{self, Write};
 
-use pulse_abi::{DamageRect, FbInfo, FsDirEntry, InputEvent, MAX_WRITE_LEN, ProcInfo, WallClock};
+use pulse_abi::{
+    DamageRect, FbInfo, FsDirEntry, InputEvent, IpcMsg, MAX_WRITE_LEN, ProcInfo, WallClock,
+};
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 use core::arch::asm;
@@ -8,9 +10,11 @@ use core::arch::asm;
 use core::mem::MaybeUninit;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 use pulse_abi::{
-    ERR_SYSCALL, SYS_CLOSE, SYS_EXIT, SYS_FB_INFO, SYS_FB_PRESENT, SYS_GETPID, SYS_KILL, SYS_MMAP,
-    SYS_MUNMAP, SYS_OPEN, SYS_POLL_EVENT, SYS_POWEROFF, SYS_PS, SYS_READ, SYS_READDIR, SYS_SPAWN,
-    SYS_TICKS, SYS_WAIT, SYS_WALLCLOCK, SYS_WRITE, SYS_YIELD,
+    ERR_SYSCALL, MAX_BATCH_RECTS, SYS_CLOSE, SYS_CREATE, SYS_EXIT, SYS_FB_INFO, SYS_FB_PRESENT,
+    SYS_FB_PRESENT_BATCH, SYS_FWRITE, SYS_GETPID, SYS_IPC_RECV, SYS_IPC_SEND, SYS_KILL, SYS_MMAP,
+    SYS_MUNMAP, SYS_OPEN, SYS_POLL_EVENT, SYS_POWEROFF, SYS_PS, SYS_READ, SYS_READDIR,
+    SYS_SHM_CREATE, SYS_SHM_MAP, SYS_SHM_UNLINK, SYS_SHM_UNMAP, SYS_SPAWN, SYS_TICKS, SYS_UNLINK,
+    SYS_WAIT, SYS_WALLCLOCK, SYS_WRITE, SYS_YIELD,
 };
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -413,6 +417,148 @@ pub fn wallclock() -> Option<WallClock> {
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
 pub fn wallclock() -> Option<WallClock> {
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn fb_present_batch(src: &[u32], stride_pixels: usize, rects: &[DamageRect]) -> bool {
+    if rects.is_empty() {
+        return true;
+    }
+    let mut offset = 0usize;
+    while offset < rects.len() {
+        let count = (rects.len() - offset).min(MAX_BATCH_RECTS);
+        let ret = unsafe {
+            syscall4(
+                SYS_FB_PRESENT_BATCH,
+                src.as_ptr() as u64,
+                stride_pixels as u64,
+                rects[offset..].as_ptr() as u64,
+                count as u64,
+            )
+        };
+        if ret == ERR_SYSCALL {
+            return false;
+        }
+        offset += count;
+    }
+    true
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn fb_present_batch(_src: &[u32], _stride_pixels: usize, _rects: &[DamageRect]) -> bool {
+    false
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn fs_create(path: &str) -> Option<u64> {
+    let ret = unsafe { syscall2(SYS_CREATE, path.as_ptr() as u64, path.len() as u64) };
+    if ret == ERR_SYSCALL { None } else { Some(ret) }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn fs_create(_path: &str) -> Option<u64> {
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn fs_unlink(path: &str) -> bool {
+    let ret = unsafe { syscall2(SYS_UNLINK, path.as_ptr() as u64, path.len() as u64) };
+    ret != ERR_SYSCALL
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn fs_unlink(_path: &str) -> bool {
+    false
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn fs_write(fd: u64, buf: &[u8]) -> Option<usize> {
+    let ret = unsafe { syscall3(SYS_FWRITE, fd, buf.as_ptr() as u64, buf.len() as u64) };
+    if ret == ERR_SYSCALL {
+        None
+    } else {
+        Some(ret as usize)
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn fs_write(_fd: u64, _buf: &[u8]) -> Option<usize> {
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn shm_create(len: usize) -> Option<u64> {
+    let ret = unsafe { syscall1(SYS_SHM_CREATE, len as u64) };
+    if ret == ERR_SYSCALL { None } else { Some(ret) }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn shm_create(_len: usize) -> Option<u64> {
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn shm_map(shm_id: u64, prot: u64) -> Option<*mut u8> {
+    let ret = unsafe { syscall2(SYS_SHM_MAP, shm_id, prot) };
+    if ret == ERR_SYSCALL || ret == 0 {
+        None
+    } else {
+        Some(ret as *mut u8)
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn shm_map(_shm_id: u64, _prot: u64) -> Option<*mut u8> {
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn shm_unmap(ptr: *mut u8) -> bool {
+    let ret = unsafe { syscall1(SYS_SHM_UNMAP, ptr as u64) };
+    ret != ERR_SYSCALL
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn shm_unmap(_ptr: *mut u8) -> bool {
+    false
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn shm_unlink(shm_id: u64) -> bool {
+    let ret = unsafe { syscall1(SYS_SHM_UNLINK, shm_id) };
+    ret != ERR_SYSCALL
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn shm_unlink(_shm_id: u64) -> bool {
+    false
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn ipc_send(dst_pid: u64, msg: &IpcMsg) -> bool {
+    let ret = unsafe { syscall2(SYS_IPC_SEND, dst_pid, (msg as *const IpcMsg) as u64) };
+    ret != ERR_SYSCALL
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn ipc_send(_dst_pid: u64, _msg: &IpcMsg) -> bool {
+    false
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn ipc_recv() -> Option<IpcMsg> {
+    let mut msg = MaybeUninit::<IpcMsg>::uninit();
+    let ret = unsafe { syscall1(SYS_IPC_RECV, msg.as_mut_ptr() as u64) };
+    if ret == 1 {
+        Some(unsafe { msg.assume_init() })
+    } else {
+        None
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn ipc_recv() -> Option<IpcMsg> {
     None
 }
 

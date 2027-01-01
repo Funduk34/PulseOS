@@ -19,6 +19,8 @@ pub const SYS_SPAWN: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAIT: u64 = 61;
 pub const SYS_KILL: u64 = 62;
+pub const SYS_CREATE: u64 = 85;
+pub const SYS_UNLINK: u64 = 87;
 pub const SYS_TICKS: u64 = 228;
 pub const SYS_FB_INFO: u64 = 256;
 pub const SYS_FB_PRESENT: u64 = 257;
@@ -27,6 +29,17 @@ pub const SYS_POWEROFF: u64 = 259;
 pub const SYS_READDIR: u64 = 260;
 pub const SYS_PS: u64 = 261;
 pub const SYS_WALLCLOCK: u64 = 262;
+pub const SYS_SHM_CREATE: u64 = 263;
+pub const SYS_SHM_MAP: u64 = 264;
+pub const SYS_SHM_UNMAP: u64 = 265;
+pub const SYS_SHM_UNLINK: u64 = 266;
+pub const SYS_IPC_SEND: u64 = 267;
+pub const SYS_IPC_RECV: u64 = 268;
+pub const SYS_FB_PRESENT_BATCH: u64 = 269;
+pub const SYS_FWRITE: u64 = 270;
+
+pub const MAX_BATCH_RECTS: usize = 64;
+pub const IPC_PAYLOAD_LEN: usize = 48;
 
 pub const EXIT_CODE_KILLED: u64 = 137;
 pub const EXIT_CODE_PAGE_FAULT: u64 = 142;
@@ -159,6 +172,42 @@ impl WallClock {
             && self.hour < 24
             && self.minute < 60
             && self.second < 60
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IpcMsg {
+    pub sender_pid: u64,
+    pub kind: u32,
+    pub payload_len: u32,
+    pub payload: [u8; IPC_PAYLOAD_LEN],
+}
+
+impl IpcMsg {
+    pub const fn empty() -> Self {
+        Self {
+            sender_pid: 0,
+            kind: 0,
+            payload_len: 0,
+            payload: [0u8; IPC_PAYLOAD_LEN],
+        }
+    }
+
+    pub fn from_bytes(kind: u32, data: &[u8]) -> Option<Self> {
+        if data.len() > IPC_PAYLOAD_LEN {
+            return None;
+        }
+        let mut msg = Self::empty();
+        msg.kind = kind;
+        msg.payload_len = data.len() as u32;
+        msg.payload[..data.len()].copy_from_slice(data);
+        Some(msg)
+    }
+
+    pub fn payload_slice(&self) -> &[u8] {
+        let len = (self.payload_len as usize).min(IPC_PAYLOAD_LEN);
+        &self.payload[..len]
     }
 }
 
@@ -330,6 +379,8 @@ const _: () = assert!(size_of::<ProcInfo>() == 80);
 const _: () = assert!(align_of::<ProcInfo>() == 8);
 const _: () = assert!(size_of::<WallClock>() == 8);
 const _: () = assert!(align_of::<WallClock>() == 2);
+const _: () = assert!(size_of::<IpcMsg>() == 64);
+const _: () = assert!(align_of::<IpcMsg>() == 8);
 
 #[cfg(test)]
 mod tests {
@@ -403,12 +454,24 @@ mod tests {
         assert_eq!(SYS_READDIR, 260);
         assert_eq!(SYS_PS, 261);
         assert_eq!(SYS_WALLCLOCK, 262);
+        assert_eq!(SYS_CREATE, 85);
+        assert_eq!(SYS_UNLINK, 87);
+        assert_eq!(SYS_SHM_CREATE, 263);
+        assert_eq!(SYS_SHM_MAP, 264);
+        assert_eq!(SYS_SHM_UNMAP, 265);
+        assert_eq!(SYS_SHM_UNLINK, 266);
+        assert_eq!(SYS_IPC_SEND, 267);
+        assert_eq!(SYS_IPC_RECV, 268);
+        assert_eq!(SYS_FB_PRESENT_BATCH, 269);
+        assert_eq!(SYS_FWRITE, 270);
         assert_eq!(size_of::<FsDirEntry>(), 80);
         assert_eq!(align_of::<FsDirEntry>(), 8);
         assert_eq!(size_of::<ProcInfo>(), 80);
         assert_eq!(align_of::<ProcInfo>(), 8);
         assert_eq!(size_of::<WallClock>(), 8);
         assert_eq!(align_of::<WallClock>(), 2);
+        assert_eq!(size_of::<IpcMsg>(), 64);
+        assert_eq!(align_of::<IpcMsg>(), 8);
         assert_eq!(size_of::<InputEvent>(), 24);
         assert!(USER_CODE_BASE < USER_STACK_BASE);
         assert!(USER_STACK_BASE < USER_ADDR_LIMIT);
@@ -437,6 +500,14 @@ mod tests {
         };
         assert!(clock.is_valid());
         assert!(!WallClock::empty().is_valid());
+    }
+
+    #[test]
+    fn ipc_msg_helpers() {
+        let msg = IpcMsg::from_bytes(7, b"ping").expect("valid payload");
+        assert_eq!(msg.kind, 7);
+        assert_eq!(msg.payload_slice(), b"ping");
+        assert!(IpcMsg::from_bytes(1, &[0u8; IPC_PAYLOAD_LEN + 1]).is_none());
     }
 
     #[test]
