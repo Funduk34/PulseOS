@@ -561,4 +561,135 @@ mod tests {
         );
         assert_eq!(procs.killed.get(), 3);
     }
+
+    #[test]
+    fn ramfs_write_rm_settings_and_bench_fb() {
+        use core::cell::RefCell;
+
+        struct RamFsMock {
+            cfg: RefCell<([u8; 128], usize)>,
+            note: RefCell<([u8; 256], usize)>,
+            deleted: RefCell<bool>,
+        }
+
+        impl FsProvider for RamFsMock {
+            fn list_dir(&self, _path: &str, _out: &mut [FsDirEntry]) -> usize {
+                0
+            }
+
+            fn read_file(&self, path: &str, out: &mut [u8]) -> usize {
+                if path == "settings.cfg" {
+                    let st = self.cfg.borrow();
+                    let n = st.1.min(out.len());
+                    out[..n].copy_from_slice(&st.0[..n]);
+                    n
+                } else if path == "notes/scratch.txt" && !*self.deleted.borrow() {
+                    let st = self.note.borrow();
+                    let n = st.1.min(out.len());
+                    out[..n].copy_from_slice(&st.0[..n]);
+                    n
+                } else {
+                    0
+                }
+            }
+
+            fn write_file(&self, path: &str, data: &[u8]) -> bool {
+                if path == "settings.cfg" {
+                    let mut st = self.cfg.borrow_mut();
+                    let n = data.len().min(st.0.len());
+                    st.0[..n].copy_from_slice(&data[..n]);
+                    st.1 = n;
+                    true
+                } else {
+                    let mut st = self.note.borrow_mut();
+                    let n = data.len().min(st.0.len());
+                    st.0[..n].copy_from_slice(&data[..n]);
+                    st.1 = n;
+                    *self.deleted.borrow_mut() = false;
+                    true
+                }
+            }
+
+            fn remove_file(&self, path: &str) -> bool {
+                if path == "notes/scratch.txt" {
+                    *self.deleted.borrow_mut() = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        let fs = RamFsMock {
+            cfg: RefCell::new(([0; 128], 0)),
+            note: RefCell::new(([0; 256], 0)),
+            deleted: RefCell::new(false),
+        };
+        let mut desktop = Desktop::new(1024, 640);
+        let mut dirty = DirtyRegions::<32>::with_size(1024, 640);
+
+        for ch in "theme light".chars() {
+            let code = if ch == ' ' { KeyCode::Space } else { KeyCode::Char };
+            desktop.handle_event_with_fs(
+                InputEvent::KeyDown { code, scalar: ch as u32, mods: Modifiers::NONE },
+                &mut dirty,
+                &fs,
+            );
+        }
+        desktop.handle_event_with_fs(
+            InputEvent::KeyDown { code: KeyCode::Enter, scalar: 0, mods: Modifiers::NONE },
+            &mut dirty,
+            &fs,
+        );
+        assert!(fs.cfg.borrow().1 > 0);
+
+        let mut reloaded = Desktop::new(1024, 640);
+        reloaded.load_fs(&fs);
+        assert_eq!(reloaded.theme_kind(), ThemeKind::PulseLight);
+
+        for ch in "write notes/scratch.txt hi".chars() {
+            let code = if ch == ' ' { KeyCode::Space } else { KeyCode::Char };
+            desktop.handle_event_with_fs(
+                InputEvent::KeyDown { code, scalar: ch as u32, mods: Modifiers::NONE },
+                &mut dirty,
+                &fs,
+            );
+        }
+        desktop.handle_event_with_fs(
+            InputEvent::KeyDown { code: KeyCode::Enter, scalar: 0, mods: Modifiers::NONE },
+            &mut dirty,
+            &fs,
+        );
+        assert!(!*fs.deleted.borrow());
+        assert_eq!(&fs.note.borrow().0[..3], b"hi\n");
+
+        for ch in "rm notes/scratch.txt".chars() {
+            let code = if ch == ' ' { KeyCode::Space } else { KeyCode::Char };
+            desktop.handle_event_with_fs(
+                InputEvent::KeyDown { code, scalar: ch as u32, mods: Modifiers::NONE },
+                &mut dirty,
+                &fs,
+            );
+        }
+        desktop.handle_event_with_fs(
+            InputEvent::KeyDown { code: KeyCode::Enter, scalar: 0, mods: Modifiers::NONE },
+            &mut dirty,
+            &fs,
+        );
+        assert!(*fs.deleted.borrow());
+
+        for ch in "bench_fb".chars() {
+            desktop.handle_event_with_fs(
+                InputEvent::KeyDown { code: KeyCode::Char, scalar: ch as u32, mods: Modifiers::NONE },
+                &mut dirty,
+                &fs,
+            );
+        }
+        let act = desktop.handle_event_with_fs(
+            InputEvent::KeyDown { code: KeyCode::Enter, scalar: 0, mods: Modifiers::NONE },
+            &mut dirty,
+            &fs,
+        );
+        assert_eq!(act, DesktopAction::BenchFb);
+    }
 }

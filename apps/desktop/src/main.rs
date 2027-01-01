@@ -44,6 +44,29 @@ impl FsProvider for KernelFs {
         let _ = pulse_rt::fs_close(fd);
         total
     }
+
+    fn write_file(&self, path: &str, data: &[u8]) -> bool {
+        let Some(fd) = pulse_rt::fs_create(path) else {
+            return false;
+        };
+        let mut offset = 0usize;
+        let mut ok = true;
+        while offset < data.len() {
+            match pulse_rt::fs_write(fd, &data[offset..]) {
+                Some(0) | None => {
+                    ok = false;
+                    break;
+                }
+                Some(wrote) => offset += wrote,
+            }
+        }
+        let _ = pulse_rt::fs_close(fd);
+        ok
+    }
+
+    fn remove_file(&self, path: &str) -> bool {
+        pulse_rt::fs_unlink(path)
+    }
 }
 
 struct KernelProcs;
@@ -156,6 +179,32 @@ pub extern "C" fn _start() -> ! {
                 DesktopAction::PowerOff => {
                     pulse_rt::write_str("pulse desktop poweroff\n");
                     pulse_rt::poweroff();
+                }
+                DesktopAction::BenchFb => {
+                    let frames = 60u32;
+                    let rects = [
+                        pulse_abi::DamageRect::new(24, 52, 320, 200),
+                        pulse_abi::DamageRect::new(424, 52, 320, 200),
+                        pulse_abi::DamageRect::new(24, 316, 320, 180),
+                        pulse_abi::DamageRect::new(424, 316, 320, 180),
+                    ];
+                    let t0 = pulse_rt::ticks();
+                    let mut i = 0u32;
+                    while i < frames {
+                        let _ = pulse_rt::fb_present_batch(pixels, stride, &rects);
+                        i += 1;
+                    }
+                    let batch_ms = pulse_rt::ticks().saturating_sub(t0).saturating_mul(MS_PER_TICK);
+                    let t1 = pulse_rt::ticks();
+                    let mut j = 0u32;
+                    while j < frames {
+                        for &r in &rects {
+                            let _ = pulse_rt::fb_present(pixels, stride, r);
+                        }
+                        j += 1;
+                    }
+                    let single_ms = pulse_rt::ticks().saturating_sub(t1).saturating_mul(MS_PER_TICK);
+                    desktop.report_fb_bench(frames, batch_ms, single_ms, &mut dirty);
                 }
             }
         }

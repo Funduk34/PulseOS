@@ -136,44 +136,151 @@ impl ProcProvider for PreviewProcs {
     }
 }
 
-struct PreviewFs;
+struct PreviewFs {
+    overlay: RefCell<Vec<(String, Vec<u8>)>>,
+    tombstones: RefCell<Vec<String>>,
+}
+
+impl PreviewFs {
+    fn new() -> Self {
+        Self {
+            overlay: RefCell::new(Vec::new()),
+            tombstones: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn is_tombstoned(&self, path: &str) -> bool {
+        self.tombstones.borrow().iter().any(|t| t == path)
+    }
+
+    fn base_file(path: &str) -> Option<&'static [u8]> {
+        match path {
+            "welcome.txt" => Some(WELCOME_TXT),
+            "about.txt" => Some(ABOUT_TXT),
+            "notes/roadmap.txt" => Some(ROADMAP_TXT),
+            "notes/shortcuts.txt" => Some(SHORTCUTS_TXT),
+            _ => None,
+        }
+    }
+}
 
 impl FsProvider for PreviewFs {
     fn list_dir(&self, path: &str, out: &mut [FsDirEntry]) -> usize {
         let p = path.trim_matches('/');
-        if p.is_empty() {
-            let items = [
-                make_dir_entry("welcome.txt", WELCOME_TXT.len() as u64, false),
-                make_dir_entry("about.txt", ABOUT_TXT.len() as u64, false),
-                make_dir_entry("notes", 0, true),
-            ];
-            let n = items.len().min(out.len());
-            out[..n].copy_from_slice(&items[..n]);
-            n
-        } else if p == "notes" {
-            let items = [
-                make_dir_entry("roadmap.txt", ROADMAP_TXT.len() as u64, false),
-                make_dir_entry("shortcuts.txt", SHORTCUTS_TXT.len() as u64, false),
-            ];
-            let n = items.len().min(out.len());
-            out[..n].copy_from_slice(&items[..n]);
-            n
-        } else {
-            0
+        let mut items: Vec<FsDirEntry> = Vec::new();
+        let overlay = self.overlay.borrow();
+        let tombstones = self.tombstones.borrow();
+
+        for (full, data) in overlay.iter() {
+            let rel = if p.is_empty() {
+                Some(full.as_str())
+            } else if let Some(rest) = full.strip_prefix(p) {
+                rest.strip_prefix('/')
+            } else {
+                None
+            };
+            if let Some(child) = rel
+                && !child.is_empty()
+            {
+                if let Some(pos) = child.find('/') {
+                    let sub = &child[..pos];
+                    if !items.iter().any(|e| e.name_str() == sub) {
+                        items.push(make_dir_entry(sub, 0, true));
+                    }
+                } else if !items.iter().any(|e| e.name_str() == child) {
+                    items.push(make_dir_entry(child, data.len() as u64, false));
+                }
+            }
         }
+
+        let base_items: &[(&str, u64, bool)] = if p.is_empty() {
+            &[
+                ("welcome.txt", WELCOME_TXT.len() as u64, false),
+                ("about.txt", ABOUT_TXT.len() as u64, false),
+                ("notes", 0, true),
+            ]
+        } else if p == "notes" {
+            &[
+                ("roadmap.txt", ROADMAP_TXT.len() as u64, false),
+                ("shortcuts.txt", SHORTCUTS_TXT.len() as u64, false),
+            ]
+        } else {
+            &[]
+        };
+
+        for &(name, size, is_dir) in base_items {
+            let full = if p.is_empty() {
+                name.to_string()
+            } else {
+                format!("{p}/{name}")
+            };
+            if tombstones.iter().any(|t| t == &full) {
+                continue;
+            }
+            if !items.iter().any(|e| e.name_str() == name) {
+                items.push(make_dir_entry(name, size, is_dir));
+            }
+        }
+
+        let n = items.len().min(out.len());
+        out[..n].copy_from_slice(&items[..n]);
+        n
     }
 
     fn read_file(&self, path: &str, out: &mut [u8]) -> usize {
-        let data: &[u8] = match path.trim_matches('/') {
-            "welcome.txt" => WELCOME_TXT,
-            "about.txt" => ABOUT_TXT,
-            "notes/roadmap.txt" => ROADMAP_TXT,
-            "notes/shortcuts.txt" => SHORTCUTS_TXT,
-            _ => return 0,
+        let p = path.trim_matches('/');
+        if let Some((_, data)) = self.overlay.borrow().iter().find(|(k, _)| k == p) {
+            let n = data.len().min(out.len());
+            out[..n].copy_from_slice(&data[..n]);
+            return n;
+        }
+        if self.is_tombstoned(p) {
+            return 0;
+        }
+        let Some(data) = Self::base_file(p) else {
+            return 0;
         };
         let n = data.len().min(out.len());
         out[..n].copy_from_slice(&data[..n]);
         n
+    }
+
+    fn write_file(&self, path: &str, data: &[u8]) -> bool {
+        let p = path.trim_matches('/');
+        if p.is_empty() || p.contains("..") {
+            return false;
+        }
+        self.tombstones.borrow_mut().retain(|t| t != p);
+        let mut overlay = self.overlay.borrow_mut();
+        if let Some((_, buf)) = overlay.iter_mut().find(|(k, _)| k == p) {
+            buf.clear();
+            buf.extend_from_slice(data);
+        } else {
+            overlay.push((p.to_string(), data.to_vec()));
+        }
+        true
+    }
+
+    fn remove_file(&self, path: &str) -> bool {
+        let p = path.trim_matches('/');
+        if p.is_empty() || p.contains("..") {
+            return false;
+        }
+        let mut overlay = self.overlay.borrow_mut();
+        let had_ram = if let Some(pos) = overlay.iter().position(|(k, _)| k == p) {
+            overlay.remove(pos);
+            true
+        } else {
+            false
+        };
+        if Self::base_file(p).is_some() {
+            let mut tombs = self.tombstones.borrow_mut();
+            if !tombs.iter().any(|t| t == p) {
+                tombs.push(p.to_string());
+            }
+            return true;
+        }
+        had_ram
     }
 }
 
@@ -192,7 +299,7 @@ fn main() -> ExitCode {
     let mut wallpaper = vec![0u32; pixel_count];
     let mut dirty = DirtyRegions::<32>::with_size(WIDTH, HEIGHT);
     let mut events = Vec::new();
-    let fs = PreviewFs;
+    let fs = PreviewFs::new();
     let procs = PreviewProcs::new();
     let mut desktop = Desktop::with_mode(WIDTH, HEIGHT, RuntimeMode::PreviewWin32);
     desktop.load_fs(&fs);
@@ -220,6 +327,9 @@ fn main() -> ExitCode {
             match desktop.handle_event_with_providers(*event, &mut dirty, &fs, &procs) {
                 DesktopAction::None => {}
                 DesktopAction::Quit | DesktopAction::PowerOff => return ExitCode::SUCCESS,
+                DesktopAction::BenchFb => {
+                    desktop.report_fb_bench(60, 12, 32, &mut dirty);
+                }
             }
         }
 

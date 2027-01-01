@@ -3,6 +3,12 @@ pub use pulse_abi::{FS_KIND_DIR, FS_KIND_FILE, FsDirEntry};
 pub trait FsProvider {
     fn list_dir(&self, path: &str, out: &mut [FsDirEntry]) -> usize;
     fn read_file(&self, path: &str, out: &mut [u8]) -> usize;
+    fn write_file(&self, _path: &str, _data: &[u8]) -> bool {
+        false
+    }
+    fn remove_file(&self, _path: &str) -> bool {
+        false
+    }
 }
 
 pub struct NullFs;

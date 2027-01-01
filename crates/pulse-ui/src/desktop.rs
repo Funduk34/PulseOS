@@ -55,10 +55,13 @@ const TERM_HISTORY: usize = 8;
 
 const NOTES_LINES: usize = 16;
 const NOTES_LINE_LEN: usize = 48;
+const NOTES_SAVE_PATH: &str = "notes/scratch.txt";
+const SETTINGS_PATH: &str = "settings.cfg";
 
-const BUILTIN_CMDS: [&str; 23] = [
+const BUILTIN_CMDS: [&str; 26] = [
     "about",
     "bench",
+    "bench_fb",
     "cat ",
     "clear",
     "crash_test",
@@ -73,6 +76,7 @@ const BUILTIN_CMDS: [&str; 23] = [
     "notes",
     "poweroff",
     "ps",
+    "rm ",
     "run ",
     "settings",
     "spawn ",
@@ -80,6 +84,7 @@ const BUILTIN_CMDS: [&str; 23] = [
     "theme ",
     "ticks",
     "uname",
+    "write ",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +92,7 @@ pub enum DesktopAction {
     None,
     Quit,
     PowerOff,
+    BenchFb,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,6 +422,7 @@ struct NotesState {
     lines: [StackBuf<NOTES_LINE_LEN>; NOTES_LINES],
     row: usize,
     col: usize,
+    status: StackBuf<32>,
 }
 
 impl NotesState {
@@ -424,12 +431,40 @@ impl NotesState {
             lines: [StackBuf::new(); NOTES_LINES],
             row: 0,
             col: 0,
+            status: StackBuf::new(),
         };
         notes.lines[0].set_str("PulseOS scratchpad");
         notes.lines[1].set_str("Click here and type.");
         notes.row = 1;
         notes.col = notes.lines[1].len;
+        notes.status.set_str("ramfs scratchpad");
         notes
+    }
+
+    fn export_bytes(&self, out: &mut [u8]) -> usize {
+        let mut last_non_empty = 0usize;
+        let mut has_any = false;
+        for r in 0..NOTES_LINES {
+            if self.lines[r].len > 0 {
+                last_non_empty = r;
+                has_any = true;
+            }
+        }
+        if !has_any {
+            return 0;
+        }
+        let mut pos = 0usize;
+        for r in 0..=last_non_empty {
+            let src = &self.lines[r].data[..self.lines[r].len];
+            let n = src.len().min(out.len().saturating_sub(pos));
+            out[pos..pos + n].copy_from_slice(&src[..n]);
+            pos += n;
+            if pos < out.len() {
+                out[pos] = b'\n';
+                pos += 1;
+            }
+        }
+        pos
     }
 
     fn clear(&mut self) {
@@ -703,6 +738,89 @@ impl Desktop {
 
     pub fn load_fs(&mut self, fs: &dyn FsProvider) {
         self.files.refresh(fs);
+        let mut cfg = [0u8; 128];
+        let got = fs.read_file(SETTINGS_PATH, &mut cfg);
+        if got > 0
+            && let Ok(text) = core::str::from_utf8(&cfg[..got])
+        {
+            for line in text.lines() {
+                if let Some(val) = line.strip_prefix("theme=") {
+                    let kind = match val.trim() {
+                        "ocean" => Some(ThemeKind::OceanDark),
+                        "light" => Some(ThemeKind::PulseLight),
+                        "dark" => Some(ThemeKind::PulseDark),
+                        _ => None,
+                    };
+                    if let Some(k) = kind {
+                        self.theme_kind = k;
+                        self.theme = k.theme();
+                        self.bg_dirty = true;
+                    }
+                } else if let Some(val) = line.strip_prefix("font=") {
+                    match val.trim() {
+                        "8x8" => self.font_kind = FontKind::Small8x8,
+                        "8x16" => self.font_kind = FontKind::Tall8x16,
+                        _ => {}
+                    }
+                } else if let Some(val) = line.strip_prefix("grid=") {
+                    match val.trim() {
+                        "0" => {
+                            self.show_grid = false;
+                            self.bg_dirty = true;
+                        }
+                        "1" => {
+                            self.show_grid = true;
+                            self.bg_dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut notes_buf = [0u8; 1024];
+        let n_got = fs.read_file(NOTES_SAVE_PATH, &mut notes_buf);
+        if n_got > 0 {
+            self.notes.load_bytes(&notes_buf[..n_got]);
+            self.notes.status.set_str("loaded notes/scratch.txt");
+        }
+    }
+
+    pub fn report_fb_bench<const N: usize>(
+        &mut self,
+        frames: u32,
+        batch_ms: u64,
+        single_ms: u64,
+        dirty: &mut DirtyRegions<N>,
+    ) {
+        let mut line = StackBuf::<TERM_LINE_LEN>::new();
+        let batch_fps = if batch_ms > 0 {
+            (frames as u64).saturating_mul(1000) / batch_ms
+        } else {
+            0
+        };
+        let _ = write!(
+            line,
+            "fb bench ({frames}f x 4r): batch={}ms (~{batch_fps} fps), single={}ms",
+            batch_ms, single_ms
+        );
+        self.terminal.push_raw(line);
+        self.invalidate_window_kind(WindowKind::Terminal, dirty);
+    }
+
+    fn save_settings(&self, fs: &dyn FsProvider) {
+        let mut buf = StackBuf::<64>::new();
+        let t = match self.theme_kind {
+            ThemeKind::PulseDark => "dark",
+            ThemeKind::OceanDark => "ocean",
+            ThemeKind::PulseLight => "light",
+        };
+        let f = match self.font_kind {
+            FontKind::Tall8x16 => "8x16",
+            FontKind::Small8x8 => "8x8",
+        };
+        let g = if self.show_grid { 1 } else { 0 };
+        let _ = write!(buf, "theme={t}\nfont={f}\ngrid={g}\n");
+        let _ = fs.write_file(SETTINGS_PATH, &buf.data[..buf.len]);
     }
 
     pub const fn width(&self) -> u32 {
@@ -1422,13 +1540,16 @@ impl Desktop {
                                 self.invalidate_sysinfo_row(SYSINFO_ROW_CLICKS, dirty);
                             } else if welcome_grid_btn(content).contains(x, y) {
                                 self.toggle_grid(dirty);
+                                self.save_settings(fs);
+                                self.files.refresh(fs);
+                                self.invalidate_window_kind(WindowKind::Files, dirty);
                             }
                         }
                         WindowKind::Files => {
                             self.on_files_click(content, x, y, dirty, fs);
                         }
                         WindowKind::Settings => {
-                            self.on_settings_click(content, x, y, dirty);
+                            self.on_settings_click(content, x, y, dirty, fs);
                         }
                         WindowKind::Notes => {
                             self.on_notes_click(content, x, y, dirty, fs);
@@ -1451,6 +1572,7 @@ impl Desktop {
         x: i32,
         y: i32,
         dirty: &mut DirtyRegions<N>,
+        fs: &dyn FsProvider,
     ) {
         let dark = settings_theme_btn(content, 0);
         let ocean = settings_theme_btn(content, 1);
@@ -1459,18 +1581,30 @@ impl Desktop {
         let f8 = settings_font_btn(content, 1);
         let grid = settings_grid_btn(content);
 
+        let mut changed = false;
         if dark.contains(x, y) {
             self.set_theme(ThemeKind::PulseDark, dirty);
+            changed = true;
         } else if ocean.contains(x, y) {
             self.set_theme(ThemeKind::OceanDark, dirty);
+            changed = true;
         } else if light.contains(x, y) {
             self.set_theme(ThemeKind::PulseLight, dirty);
+            changed = true;
         } else if f16.contains(x, y) {
             self.set_font(FontKind::Tall8x16, dirty);
+            changed = true;
         } else if f8.contains(x, y) {
             self.set_font(FontKind::Small8x8, dirty);
+            changed = true;
         } else if grid.contains(x, y) {
             self.toggle_grid(dirty);
+            changed = true;
+        }
+        if changed {
+            self.save_settings(fs);
+            self.files.refresh(fs);
+            self.invalidate_window_kind(WindowKind::Files, dirty);
         }
     }
 
@@ -1482,14 +1616,33 @@ impl Desktop {
         dirty: &mut DirtyRegions<N>,
         fs: &dyn FsProvider,
     ) {
-        if notes_clear_btn(content).contains(x, y) {
+        if notes_save_btn(content).contains(x, y) {
+            let mut buf = [0u8; 1024];
+            let len = self.notes.export_bytes(&mut buf);
+            if fs.write_file(NOTES_SAVE_PATH, &buf[..len]) {
+                self.notes.status.set_str("saved notes/scratch.txt");
+                self.files.refresh(fs);
+                self.invalidate_window_kind(WindowKind::Files, dirty);
+            } else {
+                self.notes.status.set_str("save failed (read-only)");
+            }
+            dirty.add(content);
+        } else if notes_clear_btn(content).contains(x, y) {
             self.notes.clear();
+            self.notes.status.set_str("cleared");
             dirty.add(content);
         } else if notes_load_btn(content).contains(x, y) {
             let mut buf = [0u8; 1024];
-            let got = fs.read_file("notes/roadmap.txt", &mut buf);
+            let got = fs.read_file(NOTES_SAVE_PATH, &mut buf);
             if got > 0 {
                 self.notes.load_bytes(&buf[..got]);
+                self.notes.status.set_str("loaded notes/scratch.txt");
+            } else {
+                let got2 = fs.read_file("notes/roadmap.txt", &mut buf);
+                if got2 > 0 {
+                    self.notes.load_bytes(&buf[..got2]);
+                    self.notes.status.set_str("loaded notes/roadmap.txt");
+                }
             }
             dirty.add(content);
         }
@@ -1597,6 +1750,22 @@ impl Desktop {
             return;
         }
         if self.files.viewing {
+            if files_del_btn(content).contains(x, y) {
+                let mut target = StackBuf::<PATH_BUF_LEN>::new();
+                target.set_str(self.files.view_name.as_str());
+                let ok = fs.remove_file(target.as_str());
+                let mut msg = StackBuf::<TERM_LINE_LEN>::new();
+                if ok {
+                    let _ = write!(msg, "removed {}", target.as_str());
+                    self.files.viewing = false;
+                    self.files.refresh(fs);
+                } else {
+                    let _ = write!(msg, "remove failed: {}", target.as_str());
+                }
+                self.terminal.push_raw(msg);
+                self.invalidate_window_kind(WindowKind::Terminal, dirty);
+                dirty.add(content);
+            }
             return;
         }
         let list_y = content.y + FILE_HEADER_HEIGHT as i32;
@@ -1951,10 +2120,42 @@ impl Desktop {
             return DesktopAction::None;
         }
         if cmd == "help" {
-            self.terminal.push_line("help ls cat clear ticks grid uname date");
+            self.terminal.push_line("help ls cat write rm clear ticks date");
             self.terminal.push_line("ps run <app> spawn <app> kill <pid> tasks");
-            self.terminal.push_line("hello crash_test bench theme font settings notes");
-            self.terminal.push_line("poweroff exit");
+            self.terminal.push_line("hello crash_test bench bench_fb grid uname");
+            self.terminal.push_line("theme font settings notes poweroff exit");
+        } else if cmd == "bench_fb" {
+            return DesktopAction::BenchFb;
+        } else if let Some(rest) = cmd.strip_prefix("write ") {
+            let trimmed = rest.trim_start();
+            if let Some(sp) = trimmed.find(' ') {
+                let path = trimmed[..sp].trim();
+                let text = &trimmed[sp + 1..];
+                let mut data = StackBuf::<256>::new();
+                let _ = writeln!(data, "{text}");
+                let mut msg = StackBuf::<TERM_LINE_LEN>::new();
+                if !path.is_empty() && fs.write_file(path, &data.data[..data.len]) {
+                    let _ = write!(msg, "wrote {} ({} B)", path, data.len);
+                    self.files.refresh(fs);
+                    self.invalidate_window_kind(WindowKind::Files, dirty);
+                } else {
+                    let _ = write!(msg, "write failed: {path}");
+                }
+                self.terminal.push_raw(msg);
+            } else {
+                self.terminal.push_line("usage: write <file> <text>");
+            }
+        } else if let Some(arg) = cmd.strip_prefix("rm ") {
+            let path = arg.trim();
+            let mut msg = StackBuf::<TERM_LINE_LEN>::new();
+            if !path.is_empty() && fs.remove_file(path) {
+                let _ = write!(msg, "removed {path}");
+                self.files.refresh(fs);
+                self.invalidate_window_kind(WindowKind::Files, dirty);
+            } else {
+                let _ = write!(msg, "rm failed: {path}");
+            }
+            self.terminal.push_raw(msg);
         } else if cmd == "clear" {
             self.terminal.clear();
         } else if cmd == "uname" || cmd == "about" {
@@ -1981,6 +2182,9 @@ impl Desktop {
             self.terminal.push_raw(line);
         } else if cmd == "grid" {
             self.toggle_grid(dirty);
+            self.save_settings(fs);
+            self.files.refresh(fs);
+            self.invalidate_window_kind(WindowKind::Files, dirty);
             self.terminal
                 .push_line(if self.show_grid { "grid: ON" } else { "grid: OFF" });
         } else if cmd == "settings" {
@@ -2027,15 +2231,40 @@ impl Desktop {
             }
         } else if let Some(arg) = cmd.strip_prefix("theme ") {
             match arg.trim() {
-                "dark" => self.set_theme(ThemeKind::PulseDark, dirty),
-                "ocean" => self.set_theme(ThemeKind::OceanDark, dirty),
-                "light" => self.set_theme(ThemeKind::PulseLight, dirty),
+                "dark" => {
+                    self.set_theme(ThemeKind::PulseDark, dirty);
+                    self.save_settings(fs);
+                    self.files.refresh(fs);
+                    self.invalidate_window_kind(WindowKind::Files, dirty);
+                }
+                "ocean" => {
+                    self.set_theme(ThemeKind::OceanDark, dirty);
+                    self.save_settings(fs);
+                    self.files.refresh(fs);
+                    self.invalidate_window_kind(WindowKind::Files, dirty);
+                }
+                "light" => {
+                    self.set_theme(ThemeKind::PulseLight, dirty);
+                    self.save_settings(fs);
+                    self.files.refresh(fs);
+                    self.invalidate_window_kind(WindowKind::Files, dirty);
+                }
                 _ => self.terminal.push_line("usage: theme <dark|ocean|light>"),
             }
         } else if let Some(arg) = cmd.strip_prefix("font ") {
             match arg.trim() {
-                "8x16" => self.set_font(FontKind::Tall8x16, dirty),
-                "8x8" => self.set_font(FontKind::Small8x8, dirty),
+                "8x16" => {
+                    self.set_font(FontKind::Tall8x16, dirty);
+                    self.save_settings(fs);
+                    self.files.refresh(fs);
+                    self.invalidate_window_kind(WindowKind::Files, dirty);
+                }
+                "8x8" => {
+                    self.set_font(FontKind::Small8x8, dirty);
+                    self.save_settings(fs);
+                    self.files.refresh(fs);
+                    self.invalidate_window_kind(WindowKind::Files, dirty);
+                }
                 _ => self.terminal.push_line("usage: font <8x16|8x8>"),
             }
         } else if cmd == "poweroff" {
@@ -2467,19 +2696,22 @@ impl Desktop {
         surface.stroke_rounded_rect(back, 4, self.theme.button_border);
         surface.draw_text(back.x + 10, back.y + 7, "Back", self.theme.panel_text, 1);
 
+        let mut path_x = back.x + back.width as i32 + 12;
+        if self.files.viewing {
+            let del = files_del_btn(content);
+            surface.fill_rounded_rect(del, 4, Color::rgba(0xEF, 0x44, 0x44, 0x26));
+            surface.stroke_rounded_rect(del, 4, self.theme.danger);
+            surface.draw_text(del.x + 10, del.y + 7, "Del", self.theme.danger, 1);
+            path_x = del.x + del.width as i32 + 12;
+        }
+
         let mut path_buf = StackBuf::<80>::new();
         if self.files.viewing {
             let _ = write!(path_buf, "/{}", self.files.view_name.as_str());
         } else {
             let _ = write!(path_buf, "/{}", self.files.cwd.as_str());
         }
-        surface.draw_text(
-            back.x + back.width as i32 + 12,
-            content.y + 12,
-            path_buf.as_str(),
-            self.theme.cyan,
-            1,
-        );
+        surface.draw_text(path_x, content.y + 12, path_buf.as_str(), self.theme.cyan, 1);
 
         let body_y = content.y + FILE_HEADER_HEIGHT as i32;
         let body_h = content.height.saturating_sub(FILE_HEADER_HEIGHT);
@@ -2738,6 +2970,11 @@ impl Desktop {
             self.theme.win_border,
         );
 
+        let save = notes_save_btn(content);
+        surface.fill_rounded_rect(save, 4, self.theme.accent);
+        surface.stroke_rounded_rect(save, 4, self.theme.accent);
+        surface.draw_text(save.x + 10, save.y + 7, "Save", Color::WHITE, 1);
+
         let clear = notes_clear_btn(content);
         surface.fill_rounded_rect(clear, 4, self.theme.button_bg);
         surface.stroke_rounded_rect(clear, 4, self.theme.button_border);
@@ -2751,7 +2988,7 @@ impl Desktop {
         surface.draw_text(
             load.x + load.width as i32 + 12,
             content.y + 12,
-            "in-memory scratchpad",
+            self.notes.status.as_str(),
             self.theme.panel_muted,
             1,
         );
@@ -2976,12 +3213,20 @@ const fn files_back_btn(content: Rect) -> Rect {
     Rect::new(content.x + 10, content.y + 5, 52, 22)
 }
 
+const fn files_del_btn(content: Rect) -> Rect {
+    Rect::new(content.x + 68, content.y + 5, 46, 22)
+}
+
+const fn notes_save_btn(content: Rect) -> Rect {
+    Rect::new(content.x + 10, content.y + 5, 52, 22)
+}
+
 const fn notes_clear_btn(content: Rect) -> Rect {
-    Rect::new(content.x + 10, content.y + 5, 60, 22)
+    Rect::new(content.x + 68, content.y + 5, 60, 22)
 }
 
 const fn notes_load_btn(content: Rect) -> Rect {
-    Rect::new(content.x + 78, content.y + 5, 56, 22)
+    Rect::new(content.x + 134, content.y + 5, 52, 22)
 }
 
 const fn settings_theme_btn(content: Rect, idx: usize) -> Rect {
