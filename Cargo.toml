@@ -9,6 +9,7 @@ members = [
     "apps/hello",
     "apps/crash_test",
     "apps/bench",
+    "apps/shm_client",
     "sim/pulse-sim",
     "xtask",
 ]

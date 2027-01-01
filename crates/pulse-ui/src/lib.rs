@@ -10,8 +10,9 @@ pub mod window;
 pub use desktop::{Desktop, DesktopAction, MAX_WINDOWS, PANEL_HEIGHT, RuntimeMode};
 pub use fs::{FS_KIND_DIR, FS_KIND_FILE, FsDirEntry, FsProvider, NullFs, make_dir_entry};
 pub use proc::{
-    EXIT_CODE_KILLED, EXIT_CODE_PAGE_FAULT, NullProcs, ProcInfo, ProcProvider, ProcState,
-    WallClock, make_proc_info,
+    EXIT_CODE_KILLED, EXIT_CODE_PAGE_FAULT, IPC_KIND_SHM_FRAME, IPC_KIND_SHM_INIT, IpcMsg,
+    NullProcs, ProcInfo, ProcProvider, ProcState, SHM_CANVAS_BYTES, SHM_CANVAS_H,
+    SHM_CANVAS_PIXELS, SHM_CANVAS_W, WallClock, make_proc_info,
 };
 pub use pulse_gfx::FontKind;
 pub use theme::{OCEAN_DARK, PULSE_DARK, PULSE_LIGHT, Theme, ThemeKind};
@@ -691,5 +692,68 @@ mod tests {
             &fs,
         );
         assert_eq!(act, DesktopAction::BenchFb);
+    }
+
+    #[test]
+    fn shm_ipc_frame_updates_task_manager_state() {
+        use core::cell::Cell;
+
+        struct IpcMock {
+            sent_frame: Cell<bool>,
+        }
+
+        impl ProcProvider for IpcMock {
+            fn current_pid(&self) -> u64 {
+                1
+            }
+
+            fn list_procs(&self, _out: &mut [ProcInfo]) -> usize {
+                0
+            }
+
+            fn spawn(&self, _path: &str) -> Option<u64> {
+                None
+            }
+
+            fn wait_pid(&self, _pid: u64) -> Option<u64> {
+                None
+            }
+
+            fn kill(&self, _pid: u64) -> bool {
+                false
+            }
+
+            fn wallclock(&self) -> Option<WallClock> {
+                None
+            }
+
+            fn ipc_recv(&self) -> Option<IpcMsg> {
+                if !self.sent_frame.get() {
+                    self.sent_frame.set(true);
+                    let mut payload = [0u8; 12];
+                    payload[0..4].copy_from_slice(&7u32.to_le_bytes());
+                    payload[4..12].copy_from_slice(&3u64.to_le_bytes());
+                    let mut msg = IpcMsg::from_bytes(IPC_KIND_SHM_FRAME, &payload)?;
+                    msg.sender_pid = 5;
+                    Some(msg)
+                } else {
+                    None
+                }
+            }
+
+            fn read_shm_canvas(&self, out: &mut [u32]) -> bool {
+                out[0] = 0x00FF_AA00;
+                true
+            }
+        }
+
+        let procs = IpcMock {
+            sent_frame: Cell::new(false),
+        };
+        let mut desktop = Desktop::new(1024, 640);
+        let mut dirty = DirtyRegions::<32>::with_size(1024, 640);
+        desktop.sync_runtime(&procs, &mut dirty);
+        assert_eq!(desktop.ipc_msg_count(), 1);
+        assert_eq!(desktop.shm_seq(), 7);
     }
 }

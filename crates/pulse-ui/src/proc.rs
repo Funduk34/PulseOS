@@ -1,4 +1,11 @@
-pub use pulse_abi::{EXIT_CODE_KILLED, EXIT_CODE_PAGE_FAULT, ProcInfo, ProcState, WallClock};
+pub use pulse_abi::{EXIT_CODE_KILLED, EXIT_CODE_PAGE_FAULT, IpcMsg, ProcInfo, ProcState, WallClock};
+
+pub const SHM_CANVAS_W: u32 = 160;
+pub const SHM_CANVAS_H: u32 = 64;
+pub const SHM_CANVAS_PIXELS: usize = (SHM_CANVAS_W as usize) * (SHM_CANVAS_H as usize);
+pub const SHM_CANVAS_BYTES: usize = SHM_CANVAS_PIXELS * 4;
+pub const IPC_KIND_SHM_INIT: u32 = 1;
+pub const IPC_KIND_SHM_FRAME: u32 = 2;
 
 pub trait ProcProvider {
     fn current_pid(&self) -> u64;
@@ -7,6 +14,19 @@ pub trait ProcProvider {
     fn wait_pid(&self, pid: u64) -> Option<u64>;
     fn kill(&self, pid: u64) -> bool;
     fn wallclock(&self) -> Option<WallClock>;
+    fn ipc_send(&self, _dst_pid: u64, _msg: &IpcMsg) -> bool {
+        false
+    }
+    fn ipc_recv(&self) -> Option<IpcMsg> {
+        None
+    }
+    fn launch_shm_client(&self) -> Option<(u64, u64)> {
+        None
+    }
+    fn read_shm_canvas(&self, _out: &mut [u32]) -> bool {
+        false
+    }
+    fn release_shm_canvas(&self, _dead_pid: u64) {}
 }
 
 pub struct NullProcs;

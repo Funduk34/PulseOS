@@ -69,5 +69,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "shm_client"
+version = "0.1.0"
+dependencies = [
+ "pulse-abi",
+ "pulse-rt",
+]
+
+[[package]]
 name = "xtask"
 version = "0.1.0"

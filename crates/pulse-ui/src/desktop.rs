@@ -8,7 +8,9 @@ use pulse_gfx::{Color, DirtyRegions, FontKind, Rect, Surface};
 
 use crate::cursor::{cursor_rect, draw_cursor};
 use crate::fs::{FsProvider, NullFs};
-use crate::proc::{NullProcs, ProcProvider};
+use crate::proc::{
+    IPC_KIND_SHM_FRAME, NullProcs, ProcProvider, SHM_CANVAS_H, SHM_CANVAS_PIXELS, SHM_CANVAS_W,
+};
 use crate::theme::{Theme, ThemeKind};
 use crate::window::{TITLE_BAR_HEIGHT, WINDOW_RADIUS, Window, WindowHit, WindowKind};
 
@@ -58,7 +60,7 @@ const NOTES_LINE_LEN: usize = 48;
 const NOTES_SAVE_PATH: &str = "notes/scratch.txt";
 const SETTINGS_PATH: &str = "settings.cfg";
 
-const BUILTIN_CMDS: [&str; 26] = [
+const BUILTIN_CMDS: [&str; 27] = [
     "about",
     "bench",
     "bench_fb",
@@ -79,6 +81,7 @@ const BUILTIN_CMDS: [&str; 26] = [
     "rm ",
     "run ",
     "settings",
+    "shm_client",
     "spawn ",
     "tasks",
     "theme ",
@@ -534,6 +537,12 @@ struct TasksState {
     exit_count: usize,
     last_poll_ms: u64,
     loaded: bool,
+    shm_active: bool,
+    shm_client_pid: u64,
+    shm_id: u64,
+    shm_seq: u32,
+    ipc_msgs: u64,
+    shm_pixels: [u32; SHM_CANVAS_PIXELS],
 }
 
 impl TasksState {
@@ -547,6 +556,12 @@ impl TasksState {
             exit_count: 0,
             last_poll_ms: 0,
             loaded: false,
+            shm_active: false,
+            shm_client_pid: 0,
+            shm_id: 0,
+            shm_seq: 0,
+            ipc_msgs: 0,
+            shm_pixels: [0u32; SHM_CANVAS_PIXELS],
         }
     }
 
@@ -726,9 +741,9 @@ impl Desktop {
             7,
             "Task Manager",
             "Tasks",
-            Rect::new(200, 96, 560, 340),
-            440,
-            250,
+            Rect::new(190, 86, 580, 372),
+            460,
+            290,
             false,
             WindowKind::Tasks,
         ));
@@ -927,6 +942,14 @@ impl Desktop {
         self.clock
     }
 
+    pub fn shm_seq(&self) -> u32 {
+        self.tasks.shm_seq
+    }
+
+    pub fn ipc_msg_count(&self) -> u64 {
+        self.tasks.ipc_msgs
+    }
+
     pub fn sync_runtime<const N: usize>(
         &mut self,
         procs: &dyn ProcProvider,
@@ -934,6 +957,30 @@ impl Desktop {
     ) {
         if self.tasks.self_pid == 0 {
             self.tasks.self_pid = procs.current_pid();
+        }
+        let mut shm_updated = false;
+        let mut drained = 0usize;
+        while drained < 16 {
+            let Some(msg) = procs.ipc_recv() else {
+                break;
+            };
+            drained += 1;
+            self.tasks.ipc_msgs = self.tasks.ipc_msgs.saturating_add(1);
+            if msg.kind == IPC_KIND_SHM_FRAME && msg.payload_len >= 12 {
+                let p = msg.payload_slice();
+                let seq = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                let shm_id = u64::from_le_bytes([p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]]);
+                self.tasks.shm_seq = seq;
+                self.tasks.shm_id = shm_id;
+                self.tasks.shm_client_pid = msg.sender_pid;
+                if procs.read_shm_canvas(&mut self.tasks.shm_pixels) {
+                    self.tasks.shm_active = true;
+                    shm_updated = true;
+                }
+            }
+        }
+        if shm_updated {
+            self.invalidate_window_kind(WindowKind::Tasks, dirty);
         }
         if let Some(wc) = procs.wallclock() {
             let changed = match self.clock {
@@ -984,6 +1031,10 @@ impl Desktop {
         }
         for &(pid, name, fallback_code) in &to_reap[..reap_count] {
             let code = procs.wait_pid(pid).unwrap_or(fallback_code);
+            procs.release_shm_canvas(pid);
+            if self.tasks.shm_client_pid == pid {
+                self.tasks.shm_client_pid = 0;
+            }
             self.tasks.record_exit(pid, name.as_str(), code);
             let mut msg = StackBuf::<TERM_LINE_LEN>::new();
             let _ = write!(msg, "[exit] pid={pid} ({}) code={code}", name.as_str());
@@ -1655,6 +1706,25 @@ impl Desktop {
         dirty: &mut DirtyRegions<N>,
     ) {
         let mut msg = StackBuf::<TERM_LINE_LEN>::new();
+        if app == "shm_client" {
+            match procs.launch_shm_client() {
+                Some((pid, shm_id)) => {
+                    self.tasks.shm_client_pid = pid;
+                    self.tasks.shm_id = shm_id;
+                    self.tasks.shm_seq = 0;
+                    self.tasks.shm_active = false;
+                    let _ = write!(msg, "spawned shm_client (pid={pid}, shm={shm_id})");
+                    self.terminal.push_raw(msg);
+                    self.refresh_procs(procs, dirty);
+                }
+                None => {
+                    self.terminal.push_line("spawn failed: shm_client");
+                }
+            }
+            self.invalidate_window_kind(WindowKind::Terminal, dirty);
+            self.invalidate_window_kind(WindowKind::Tasks, dirty);
+            return;
+        }
         match procs.spawn(app) {
             Some(pid) => {
                 let _ = write!(msg, "spawned {app} (pid={pid})");
@@ -1713,6 +1783,10 @@ impl Desktop {
         }
         if tasks_crash_btn(content).contains(x, y) {
             self.spawn_and_log("crash_test", procs, dirty);
+            return;
+        }
+        if tasks_shm_btn(content).contains(x, y) {
+            self.spawn_and_log("shm_client", procs, dirty);
             return;
         }
 
@@ -2215,7 +2289,7 @@ impl Desktop {
                     self.terminal.push_raw(line);
                 }
             }
-        } else if cmd == "hello" || cmd == "crash_test" || cmd == "bench" {
+        } else if cmd == "hello" || cmd == "crash_test" || cmd == "bench" || cmd == "shm_client" {
             self.spawn_and_log(cmd, procs, dirty);
         } else if let Some(app) = cmd.strip_prefix("run ").or_else(|| cmd.strip_prefix("spawn ")) {
             let app = app.trim();
@@ -3049,6 +3123,11 @@ impl Desktop {
         surface.stroke_rounded_rect(crash_btn, 4, self.theme.danger);
         surface.draw_text(crash_btn.x + 8, crash_btn.y + 7, "Crash", self.theme.danger, 1);
 
+        let shm_btn = tasks_shm_btn(content);
+        surface.fill_rounded_rect(shm_btn, 4, self.theme.button_bg);
+        surface.stroke_rounded_rect(shm_btn, 4, self.theme.accent);
+        surface.draw_text(shm_btn.x + 10, shm_btn.y + 7, "Shm", self.theme.accent, 1);
+
         let mut summary = StackBuf::<24>::new();
         let _ = write!(summary, "{} proc", self.tasks.proc_count);
         let sw = summary.as_str().len() as i32 * 8;
@@ -3142,33 +3221,45 @@ impl Desktop {
             let ex_y = content.y + content.height as i32 - exits_h as i32;
             surface.fill_rect(Rect::new(content.x, ex_y, content.width, exits_h), self.theme.inset_bg);
             surface.fill_rect(Rect::new(content.x, ex_y, content.width, 1), self.theme.win_border);
+
+            let show_shm_panel = content.width >= 440;
+            let exits_w = if show_shm_panel {
+                content.width.saturating_sub(SHM_CANVAS_W + 28)
+            } else {
+                content.width
+            };
+
             surface.draw_text(content.x + 12, ex_y + 6, "RECENT EXITS", self.theme.panel_muted, 1);
             if self.tasks.exit_count == 0 {
                 surface.draw_text(
                     content.x + 12,
                     ex_y + 22,
-                    "Launch Hello, Bench, or Crash to test isolation.",
+                    if exits_w >= 380 {
+                        "Launch Hello, Bench, Crash, or Shm."
+                    } else {
+                        "Launch demo apps above."
+                    },
                     self.theme.panel_muted,
                     1,
                 );
             } else {
-                let max_rows = ((exits_h.saturating_sub(20)) / 14) as usize;
+                let max_rows = ((exits_h.saturating_sub(24)) / 14) as usize;
                 let show = self.tasks.exit_count.min(max_rows);
                 for i in 0..show {
                     let rec = &self.tasks.exits[i];
-                    let mut line = StackBuf::<64>::new();
+                    let mut line = StackBuf::<40>::new();
                     let tag = if rec.exit_code == EXIT_CODE_PAGE_FAULT {
-                        " (#PF isolated)"
+                        " #PF"
                     } else if rec.exit_code == EXIT_CODE_KILLED {
-                        " (killed)"
+                        " kill"
                     } else if rec.exit_code == 0 {
-                        " (ok)"
+                        " ok"
                     } else {
                         ""
                     };
                     let _ = write!(
                         line,
-                        "pid {:<3} {:<12} exit={}{}",
+                        "pid {:<2} {:<10} ={}{}",
                         rec.pid,
                         rec.name.as_str(),
                         rec.exit_code,
@@ -3183,6 +3274,35 @@ impl Desktop {
                     };
                     surface.draw_text(content.x + 12, ex_y + 22 + i as i32 * 14, line.as_str(), col, 1);
                 }
+            }
+
+            if show_shm_panel {
+                let cx = content.x + content.width as i32 - SHM_CANVAS_W as i32 - 12;
+                let mut hdr = StackBuf::<28>::new();
+                if self.tasks.shm_id > 0 {
+                    let _ = write!(hdr, "SHM #{} seq:{}", self.tasks.shm_id, self.tasks.shm_seq);
+                } else {
+                    let _ = write!(hdr, "IPC / SHM PREVIEW");
+                }
+                surface.draw_text(cx, ex_y + 6, hdr.as_str(), self.theme.cyan, 1);
+                let box_rect = Rect::new(cx, ex_y + 20, SHM_CANVAS_W, SHM_CANVAS_H);
+                if self.tasks.shm_active {
+                    surface.blit_opaque(
+                        box_rect.x,
+                        box_rect.y,
+                        &self.tasks.shm_pixels,
+                        SHM_CANVAS_W,
+                        SHM_CANVAS_H,
+                        SHM_CANVAS_W as usize,
+                    );
+                } else {
+                    surface.fill_rect(box_rect, self.theme.term_bg);
+                    surface.stroke_rect(box_rect, 1, self.theme.win_border);
+                    surface.draw_text(cx + 22, ex_y + 48, "Click 'Shm'", self.theme.panel_muted, 1);
+                }
+                let mut meta = StackBuf::<28>::new();
+                let _ = write!(meta, "ipc:{} msg  {}x{}", self.tasks.ipc_msgs, SHM_CANVAS_W, SHM_CANVAS_H);
+                surface.draw_text(cx, ex_y + 88, meta.as_str(), self.theme.panel_muted, 1);
             }
         }
     }
@@ -3257,12 +3377,16 @@ const fn tasks_crash_btn(content: Rect) -> Rect {
     Rect::new(content.x + 182, content.y + 5, 56, 22)
 }
 
+const fn tasks_shm_btn(content: Rect) -> Rect {
+    Rect::new(content.x + 244, content.y + 5, 44, 22)
+}
+
 const fn tasks_kill_btn(content: Rect, row_y: i32) -> Rect {
     Rect::new(content.x + content.width as i32 - 54, row_y + 2, 44, 16)
 }
 
 const fn tasks_exits_height(content: Rect) -> u32 {
-    if content.height >= 200 { 96 } else { 0 }
+    if content.height >= 200 { 104 } else { 0 }
 }
 
 const fn rect_contains(outer: Rect, inner: Rect) -> bool {

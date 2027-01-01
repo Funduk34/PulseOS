@@ -1,13 +1,15 @@
 mod win32;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::env;
 use std::process::ExitCode;
 
 use pulse_gfx::{DirtyRegions, DisplaySink, Surface};
 use pulse_ui::{
     Desktop, DesktopAction, EXIT_CODE_KILLED, EXIT_CODE_PAGE_FAULT, FsDirEntry, FsProvider,
-    ProcInfo, ProcProvider, ProcState, RuntimeMode, WallClock, make_dir_entry, make_proc_info,
+    IPC_KIND_SHM_FRAME, IpcMsg, ProcInfo, ProcProvider, ProcState, RuntimeMode, SHM_CANVAS_H,
+    SHM_CANVAS_PIXELS, SHM_CANVAS_W, WallClock, make_dir_entry, make_proc_info,
 };
 use win32::Win32Window;
 
@@ -28,7 +30,14 @@ struct MockProc {
 
 struct PreviewProcsState {
     next_pid: u64,
+    next_shm_id: u64,
     procs: Vec<MockProc>,
+    ipc: VecDeque<IpcMsg>,
+    shm_pid: Option<u64>,
+    shm_id: u64,
+    shm_seq: u32,
+    shm_next_ms: u64,
+    shm_buf: Vec<u32>,
 }
 
 struct PreviewProcs {
@@ -40,11 +49,18 @@ impl PreviewProcs {
         Self {
             state: RefCell::new(PreviewProcsState {
                 next_pid: 2,
+                next_shm_id: 1,
                 procs: vec![MockProc {
                     info: make_proc_info(1, "desktop", ProcState::Running, 0x001a_3000, 32, 320, 0),
                     exit_at_ms: None,
                     pending_code: 0,
                 }],
+                ipc: VecDeque::new(),
+                shm_pid: None,
+                shm_id: 0,
+                shm_seq: 0,
+                shm_next_ms: 0,
+                shm_buf: vec![0u32; SHM_CANVAS_PIXELS],
             }),
         }
     }
@@ -59,6 +75,60 @@ impl PreviewProcs {
                 p.info.state = ProcState::Zombie;
                 p.info.exit_code = p.pending_code;
             }
+        }
+        if let Some(pid) = st.shm_pid
+            && now_ms >= st.shm_next_ms
+        {
+            let alive = st
+                .procs
+                .iter()
+                .any(|p| p.info.pid == pid && p.info.state != ProcState::Zombie);
+            if alive {
+                let seq = st.shm_seq;
+                let shm_id = st.shm_id;
+                render_mock_shm(&mut st.shm_buf, seq);
+                let mut payload = [0u8; 12];
+                payload[0..4].copy_from_slice(&seq.to_le_bytes());
+                payload[4..12].copy_from_slice(&shm_id.to_le_bytes());
+                if let Some(mut msg) = IpcMsg::from_bytes(IPC_KIND_SHM_FRAME, &payload) {
+                    msg.sender_pid = pid;
+                    st.ipc.push_back(msg);
+                }
+                st.shm_seq = seq.wrapping_add(1);
+                st.shm_next_ms = now_ms + 50;
+            }
+        }
+    }
+}
+
+fn render_mock_shm(buf: &mut [u32], seq: u32) {
+    let w = SHM_CANVAS_W as usize;
+    let h = SHM_CANVAS_H as usize;
+    let bar_x = ((seq.saturating_mul(3)) as usize) % w;
+    let band_y = ((seq.saturating_mul(2)) as usize) % h;
+    for y in 0..h {
+        let gy = ((y as u32).saturating_mul(200) / h as u32) as u8;
+        for x in 0..w {
+            let mut r = ((x as u32).wrapping_add(seq.wrapping_mul(4)) & 0xFF) as u8 / 3 + 18;
+            let mut g = (gy / 2).saturating_add(((x ^ y) & 0x1F) as u8);
+            let mut b = 120u8.saturating_add(((seq.wrapping_mul(5)).wrapping_add(x as u32) & 0x7F) as u8);
+            let dx = x.abs_diff(bar_x);
+            if dx < 10 {
+                let glow = (10 - dx) as u8 * 18;
+                r = r.saturating_add(glow);
+                g = g.saturating_add(glow / 2);
+            }
+            let dy = y.abs_diff(band_y);
+            if dy < 3 {
+                g = g.saturating_add(110);
+                b = b.saturating_add(90);
+            }
+            if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                r = 0x38;
+                g = 0xBD;
+                b = 0xF8;
+            }
+            buf[y * w + x] = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
         }
     }
 }
@@ -133,6 +203,46 @@ impl ProcProvider for PreviewProcs {
     fn wallclock(&self) -> Option<WallClock> {
         let wc = Win32Window::wallclock_utc();
         if wc.is_valid() { Some(wc) } else { None }
+    }
+
+    fn ipc_recv(&self) -> Option<IpcMsg> {
+        self.state.borrow_mut().ipc.pop_front()
+    }
+
+    fn launch_shm_client(&self) -> Option<(u64, u64)> {
+        let now = Win32Window::ticks_ms();
+        let mut st = self.state.borrow_mut();
+        let pid = st.next_pid;
+        st.next_pid += 1;
+        let shm_id = st.next_shm_id;
+        st.next_shm_id += 1;
+        let cr3 = 0x0020_0000 + pid * 0x10_000;
+        st.procs.push(MockProc {
+            info: make_proc_info(pid, "shm_client", ProcState::Running, cr3, 10, 10, 0),
+            exit_at_ms: Some(now + 30_000),
+            pending_code: 0,
+        });
+        st.shm_pid = Some(pid);
+        st.shm_id = shm_id;
+        st.shm_seq = 0;
+        st.shm_next_ms = now;
+        Some((pid, shm_id))
+    }
+
+    fn read_shm_canvas(&self, out: &mut [u32]) -> bool {
+        let st = self.state.borrow();
+        if out.len() < SHM_CANVAS_PIXELS {
+            return false;
+        }
+        out[..SHM_CANVAS_PIXELS].copy_from_slice(&st.shm_buf[..SHM_CANVAS_PIXELS]);
+        true
+    }
+
+    fn release_shm_canvas(&self, dead_pid: u64) {
+        let mut st = self.state.borrow_mut();
+        if st.shm_pid == Some(dead_pid) {
+            st.shm_pid = None;
+        }
     }
 }
 

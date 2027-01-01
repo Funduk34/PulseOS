@@ -16,7 +16,7 @@ const ABOUT_TXT: &[u8] = b"PulseOS v0.5.0\nArch   : x86_64 (no_std, zero externa
 const ROADMAP_TXT: &[u8] = b"PulseOS Roadmap\n\n[x] v0.1 - pulse-abi, pulse-gfx, pulse-ui, ELF64\n[x] v0.2 - targeted redraw, culling, release LTO\n[x] v0.3 - mmap backbuffer, initrd VFS, Files, Terminal\n[x] v0.4 - 8x16 font, resize/max/min, themes, Notes\n[x] v0.5 - multi-process apps, Task Manager, RTC, crash demo\n[ ] v0.6 - IPC/shm compositor, writable RAMFS\n";
 const SHORTCUTS_TXT: &[u8] = b"Shortcuts\n\nF1-F4   : Welcome, SysInfo, Files, Terminal\nDblClk  : Maximize / restore window\nUp/Down : Terminal command history\nTab     : Complete cmd/file or cycle focus\nCtrl+L  : Clear terminal\nWheel   : Scroll Files / Terminal\nEsc     : Exit\n";
 
-const USER_APPS: [&str; 4] = ["desktop", "hello", "crash_test", "bench"];
+const USER_APPS: [&str; 5] = ["desktop", "hello", "crash_test", "bench", "shm_client"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -183,6 +183,8 @@ fn build_target_crates(root: &Path, release: bool) -> Result<(), String> {
         "crash_test",
         "-p",
         "bench",
+        "-p",
+        "shm_client",
         "--target",
         USER_TARGET,
     ];

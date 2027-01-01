@@ -1,14 +1,17 @@
 #![no_std]
 #![no_main]
 
+use core::cell::Cell;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::slice;
 
+use pulse_abi::IpcMsg;
 use pulse_gfx::{DirtyRegions, Surface};
 use pulse_rt::{DebugConsole, PROT_READ, PROT_WRITE};
 use pulse_ui::{
-    Desktop, DesktopAction, FsDirEntry, FsProvider, ProcInfo, ProcProvider, RuntimeMode, WallClock,
+    Desktop, DesktopAction, FsDirEntry, FsProvider, IPC_KIND_SHM_INIT, ProcInfo, ProcProvider,
+    RuntimeMode, SHM_CANVAS_BYTES, SHM_CANVAS_H, SHM_CANVAS_PIXELS, SHM_CANVAS_W, WallClock,
 };
 
 const MS_PER_TICK: u64 = 10;
@@ -69,7 +72,33 @@ impl FsProvider for KernelFs {
     }
 }
 
-struct KernelProcs;
+struct KernelProcs {
+    shm_id: Cell<u64>,
+    shm_ptr: Cell<*mut u8>,
+    shm_pid: Cell<u64>,
+}
+
+impl KernelProcs {
+    const fn new() -> Self {
+        Self {
+            shm_id: Cell::new(0),
+            shm_ptr: Cell::new(core::ptr::null_mut()),
+            shm_pid: Cell::new(0),
+        }
+    }
+
+    fn cleanup_shm(&self) {
+        let ptr = self.shm_ptr.replace(core::ptr::null_mut());
+        if !ptr.is_null() {
+            let _ = pulse_rt::shm_unmap(ptr);
+        }
+        let id = self.shm_id.replace(0);
+        if id != 0 {
+            let _ = pulse_rt::shm_unlink(id);
+        }
+        self.shm_pid.set(0);
+    }
+}
 
 impl ProcProvider for KernelProcs {
     fn current_pid(&self) -> u64 {
@@ -104,6 +133,66 @@ impl ProcProvider for KernelProcs {
 
     fn wallclock(&self) -> Option<WallClock> {
         pulse_rt::wallclock()
+    }
+
+    fn ipc_send(&self, dst_pid: u64, msg: &IpcMsg) -> bool {
+        pulse_rt::ipc_send(dst_pid, msg)
+    }
+
+    fn ipc_recv(&self) -> Option<IpcMsg> {
+        pulse_rt::ipc_recv()
+    }
+
+    fn launch_shm_client(&self) -> Option<(u64, u64)> {
+        self.cleanup_shm();
+        let shm_id = pulse_rt::shm_create(SHM_CANVAS_BYTES)?;
+        let Some(ptr) = pulse_rt::shm_map(shm_id, PROT_READ | PROT_WRITE) else {
+            let _ = pulse_rt::shm_unlink(shm_id);
+            return None;
+        };
+        let Some(child_pid) = pulse_rt::spawn("shm_client") else {
+            let _ = pulse_rt::shm_unmap(ptr);
+            let _ = pulse_rt::shm_unlink(shm_id);
+            return None;
+        };
+        let desktop_pid = pulse_rt::getpid();
+        let mut payload = [0u8; 24];
+        payload[0..8].copy_from_slice(&desktop_pid.to_le_bytes());
+        payload[8..16].copy_from_slice(&shm_id.to_le_bytes());
+        payload[16..20].copy_from_slice(&SHM_CANVAS_W.to_le_bytes());
+        payload[20..24].copy_from_slice(&SHM_CANVAS_H.to_le_bytes());
+        let Some(msg) = IpcMsg::from_bytes(IPC_KIND_SHM_INIT, &payload) else {
+            let _ = pulse_rt::kill(child_pid);
+            let _ = pulse_rt::shm_unmap(ptr);
+            let _ = pulse_rt::shm_unlink(shm_id);
+            return None;
+        };
+        if !pulse_rt::ipc_send(child_pid, &msg) {
+            let _ = pulse_rt::kill(child_pid);
+            let _ = pulse_rt::shm_unmap(ptr);
+            let _ = pulse_rt::shm_unlink(shm_id);
+            return None;
+        }
+        self.shm_id.set(shm_id);
+        self.shm_ptr.set(ptr);
+        self.shm_pid.set(child_pid);
+        Some((child_pid, shm_id))
+    }
+
+    fn read_shm_canvas(&self, out: &mut [u32]) -> bool {
+        let ptr = self.shm_ptr.get();
+        if ptr.is_null() || out.len() < SHM_CANVAS_PIXELS {
+            return false;
+        }
+        let src = unsafe { slice::from_raw_parts(ptr as *const u32, SHM_CANVAS_PIXELS) };
+        out[..SHM_CANVAS_PIXELS].copy_from_slice(src);
+        true
+    }
+
+    fn release_shm_canvas(&self, dead_pid: u64) {
+        if self.shm_pid.get() == dead_pid {
+            self.cleanup_shm();
+        }
     }
 }
 
@@ -151,7 +240,7 @@ pub extern "C" fn _start() -> ! {
     let mut bg_pixels = bg_ptr.map(|ptr| unsafe { slice::from_raw_parts_mut(ptr as *mut u32, pixel_count) });
 
     let fs = KernelFs;
-    let procs = KernelProcs;
+    let procs = KernelProcs::new();
     let mut desktop = Desktop::with_mode(width, height, RuntimeMode::Ring3Kernel);
     desktop.load_fs(&fs);
     let mut dirty = DirtyRegions::<32>::with_size(width, height);
@@ -169,6 +258,7 @@ pub extern "C" fn _start() -> ! {
             match desktop.handle_event_with_providers(event, &mut dirty, &fs, &procs) {
                 DesktopAction::None => {}
                 DesktopAction::Quit => {
+                    procs.cleanup_shm();
                     pulse_rt::write_str("pulse desktop exit\n");
                     if let Some(ptr) = bg_ptr {
                         let _ = pulse_rt::munmap(ptr, buf_bytes);
