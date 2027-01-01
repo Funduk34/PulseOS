@@ -171,9 +171,7 @@ pub extern "C" fn _start() -> ! {
                 let bg_ref = bg_pixels.as_deref();
                 desktop.render_dirty_with_bg(&mut surface, &dirty, bg_ref);
             }
-            for &region in dirty.as_slice() {
-                let _ = pulse_rt::fb_present(pixels, stride, region);
-            }
+            let _ = pulse_rt::fb_present_batch(pixels, stride, dirty.as_slice());
             dirty.clear();
         } else {
             pulse_rt::yield_now();
