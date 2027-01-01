@@ -1,24 +1,34 @@
 use core::fmt::{self, Write};
 
-use pulse_abi::{FsDirEntry, InputEvent, KeyCode, Modifiers, PointerButtons};
+use pulse_abi::{
+    EXIT_CODE_KILLED, EXIT_CODE_PAGE_FAULT, FsDirEntry, InputEvent, KeyCode, Modifiers,
+    PointerButtons, ProcInfo, ProcState, WallClock,
+};
 use pulse_gfx::{Color, DirtyRegions, FontKind, Rect, Surface};
 
 use crate::cursor::{cursor_rect, draw_cursor};
 use crate::fs::{FsProvider, NullFs};
+use crate::proc::{NullProcs, ProcProvider};
 use crate::theme::{Theme, ThemeKind};
 use crate::window::{TITLE_BAR_HEIGHT, WINDOW_RADIUS, Window, WindowHit, WindowKind};
 
 pub const PANEL_HEIGHT: u32 = 34;
-pub const MAX_WINDOWS: usize = 6;
+pub const MAX_WINDOWS: usize = 7;
 
-const PANEL_CHIP_WIDTH: u32 = 90;
+const PANEL_CHIP_WIDTH: u32 = 86;
 const PANEL_CHIP_HEIGHT: u32 = 22;
-const PANEL_CHIP_GAP: i32 = 5;
-const PANEL_CHIP_START_X: i32 = 144;
+const PANEL_CHIP_GAP: i32 = 4;
+const PANEL_CHIP_START_X: i32 = 136;
 const PANEL_POWER_WIDTH: u32 = 60;
 const PANEL_POWER_HEIGHT: u32 = 22;
 const PANEL_POWER_MARGIN: i32 = 12;
-const PANEL_STATUS_WIDTH: u32 = 210;
+const PANEL_STATUS_WIDTH: u32 = 230;
+
+const MAX_PROCS_VIEW: usize = 24;
+const MAX_EXITS: usize = 6;
+const PROC_ROW_HEIGHT: u32 = 20;
+const PROC_COL_HEADER_H: u32 = 20;
+const PROC_POLL_MS: u64 = 250;
 
 const DOUBLE_CLICK_MS: u64 = 450;
 const DOUBLE_CLICK_DIST: i32 = 6;
@@ -46,19 +56,30 @@ const TERM_HISTORY: usize = 8;
 const NOTES_LINES: usize = 16;
 const NOTES_LINE_LEN: usize = 48;
 
-const BUILTIN_CMDS: [&str; 12] = [
+const BUILTIN_CMDS: [&str; 23] = [
     "about",
+    "bench",
     "cat ",
     "clear",
+    "crash_test",
+    "date",
     "exit",
     "font ",
     "grid",
     "help",
+    "hello",
+    "kill ",
     "ls",
     "notes",
     "poweroff",
+    "ps",
+    "run ",
     "settings",
+    "spawn ",
+    "tasks",
     "theme ",
+    "ticks",
+    "uname",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,7 +297,7 @@ impl TerminalState {
             history_len: 0,
             history_idx: None,
         };
-        term.push_line("PulseOS v0.4.0 terminal");
+        term.push_line("PulseOS v0.5.0 terminal");
         term.push_line("Type 'help' for commands.");
         term
     }
@@ -452,6 +473,88 @@ impl NotesState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ExitRecord {
+    pid: u64,
+    name: StackBuf<24>,
+    exit_code: u64,
+}
+
+impl ExitRecord {
+    const fn empty() -> Self {
+        Self {
+            pid: 0,
+            name: StackBuf::new(),
+            exit_code: 0,
+        }
+    }
+}
+
+struct TasksState {
+    procs: [ProcInfo; MAX_PROCS_VIEW],
+    proc_count: usize,
+    scroll: usize,
+    self_pid: u64,
+    exits: [ExitRecord; MAX_EXITS],
+    exit_count: usize,
+    last_poll_ms: u64,
+    loaded: bool,
+}
+
+impl TasksState {
+    const fn new() -> Self {
+        Self {
+            procs: [ProcInfo::empty(); MAX_PROCS_VIEW],
+            proc_count: 0,
+            scroll: 0,
+            self_pid: 0,
+            exits: [ExitRecord::empty(); MAX_EXITS],
+            exit_count: 0,
+            last_poll_ms: 0,
+            loaded: false,
+        }
+    }
+
+    fn record_exit(&mut self, pid: u64, name: &str, exit_code: u64) {
+        let mut rec = ExitRecord::empty();
+        rec.pid = pid;
+        rec.name.set_str(name);
+        rec.exit_code = exit_code;
+        if self.exit_count < MAX_EXITS {
+            let mut i = self.exit_count;
+            while i > 0 {
+                self.exits[i] = self.exits[i - 1];
+                i -= 1;
+            }
+            self.exit_count += 1;
+        } else {
+            let mut i = MAX_EXITS - 1;
+            while i > 0 {
+                self.exits[i] = self.exits[i - 1];
+                i -= 1;
+            }
+        }
+        self.exits[0] = rec;
+    }
+
+    fn list_changed(&self, prev: &[ProcInfo], prev_count: usize) -> bool {
+        if self.proc_count != prev_count {
+            return true;
+        }
+        for i in 0..self.proc_count {
+            if self.procs[i].pid != prev[i].pid
+                || self.procs[i].state != prev[i].state
+                || self.procs[i].user_pages != prev[i].user_pages
+                || self.procs[i].mmap_pages != prev[i].mmap_pages
+                || self.procs[i].exit_code != prev[i].exit_code
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub struct Desktop {
     width: u32,
     height: u32,
@@ -473,11 +576,13 @@ pub struct Desktop {
     counter: u32,
     now_ms: u64,
     uptime_secs: u64,
+    clock: Option<WallClock>,
     last_key: StackBuf<KEY_BUF_LEN>,
     last_dirty_count: usize,
     files: FilesState,
     terminal: TerminalState,
     notes: NotesState,
+    tasks: TasksState,
 }
 
 impl Desktop {
@@ -508,11 +613,13 @@ impl Desktop {
             counter: 0,
             now_ms: 0,
             uptime_secs: 0,
+            clock: None,
             last_key: StackBuf::new(),
             last_dirty_count: 0,
             files: FilesState::new(),
             terminal: TerminalState::new(),
             notes: NotesState::new(),
+            tasks: TasksState::new(),
         };
         desktop.last_key.set_str("-");
 
@@ -579,6 +686,16 @@ impl Desktop {
             210,
             false,
             WindowKind::Notes,
+        ));
+        desktop.add_window(Window::new(
+            7,
+            "Task Manager",
+            "Tasks",
+            Rect::new(200, 96, 560, 340),
+            440,
+            250,
+            false,
+            WindowKind::Tasks,
         ));
         desktop.focus_top_visible();
         desktop
@@ -672,6 +789,106 @@ impl Desktop {
         self.notes.total_bytes()
     }
 
+    pub fn proc_count(&self) -> usize {
+        self.tasks.proc_count
+    }
+
+    pub fn exit_record_count(&self) -> usize {
+        self.tasks.exit_count
+    }
+
+    pub fn last_exit_code(&self) -> Option<u64> {
+        if self.tasks.exit_count > 0 {
+            Some(self.tasks.exits[0].exit_code)
+        } else {
+            None
+        }
+    }
+
+    pub fn wallclock(&self) -> Option<WallClock> {
+        self.clock
+    }
+
+    pub fn sync_runtime<const N: usize>(
+        &mut self,
+        procs: &dyn ProcProvider,
+        dirty: &mut DirtyRegions<N>,
+    ) {
+        if self.tasks.self_pid == 0 {
+            self.tasks.self_pid = procs.current_pid();
+        }
+        if let Some(wc) = procs.wallclock() {
+            let changed = match self.clock {
+                Some(prev) => {
+                    prev.year != wc.year
+                        || prev.month != wc.month
+                        || prev.day != wc.day
+                        || prev.hour != wc.hour
+                        || prev.minute != wc.minute
+                        || prev.second != wc.second
+                }
+                None => true,
+            };
+            if changed {
+                self.clock = Some(wc);
+                dirty.add(self.panel_status_rect());
+                self.invalidate_sysinfo_row(SYSINFO_ROW_UPTIME, dirty);
+            }
+        }
+        if !self.tasks.loaded || self.now_ms.saturating_sub(self.tasks.last_poll_ms) >= PROC_POLL_MS {
+            self.refresh_procs(procs, dirty);
+        }
+    }
+
+    fn refresh_procs<const N: usize>(
+        &mut self,
+        procs: &dyn ProcProvider,
+        dirty: &mut DirtyRegions<N>,
+    ) {
+        let prev = self.tasks.procs;
+        let prev_count = self.tasks.proc_count;
+        let count = procs.list_procs(&mut self.tasks.procs);
+        self.tasks.proc_count = count;
+        self.tasks.last_poll_ms = self.now_ms;
+        self.tasks.loaded = true;
+
+        let mut reaped_any = false;
+        let mut to_reap = [(0u64, StackBuf::<24>::new(), 0u64); MAX_EXITS];
+        let mut reap_count = 0usize;
+        for i in 0..count {
+            let p = self.tasks.procs[i];
+            if p.state == ProcState::Zombie && p.pid != self.tasks.self_pid && reap_count < MAX_EXITS {
+                let mut name = StackBuf::<24>::new();
+                name.set_str(p.name_str());
+                to_reap[reap_count] = (p.pid, name, p.exit_code);
+                reap_count += 1;
+            }
+        }
+        for &(pid, name, fallback_code) in &to_reap[..reap_count] {
+            let code = procs.wait_pid(pid).unwrap_or(fallback_code);
+            self.tasks.record_exit(pid, name.as_str(), code);
+            let mut msg = StackBuf::<TERM_LINE_LEN>::new();
+            let _ = write!(msg, "[exit] pid={pid} ({}) code={code}", name.as_str());
+            if code == EXIT_CODE_PAGE_FAULT {
+                let _ = write!(msg, " (#PF isolated)");
+            } else if code == EXIT_CODE_KILLED {
+                let _ = write!(msg, " (killed)");
+            }
+            self.terminal.push_raw(msg);
+            reaped_any = true;
+        }
+        if reaped_any {
+            self.tasks.proc_count = procs.list_procs(&mut self.tasks.procs);
+            self.invalidate_window_kind(WindowKind::Terminal, dirty);
+            self.invalidate_window_kind(WindowKind::Tasks, dirty);
+        } else if self.tasks.list_changed(&prev, prev_count) {
+            self.invalidate_window_kind(WindowKind::Tasks, dirty);
+        }
+        if self.tasks.scroll >= self.tasks.proc_count {
+            self.tasks.scroll = 0;
+        }
+    }
+
     pub fn set_time_ms<const N: usize>(&mut self, ms: u64, dirty: &mut DirtyRegions<N>) {
         self.now_ms = ms;
         self.set_uptime_secs(ms / 1000, dirty);
@@ -704,8 +921,22 @@ impl Desktop {
         dirty: &mut DirtyRegions<N>,
         fs: &dyn FsProvider,
     ) -> DesktopAction {
+        self.handle_event_with_providers(event, dirty, fs, &NullProcs)
+    }
+
+    pub fn handle_event_with_providers<const N: usize>(
+        &mut self,
+        event: InputEvent,
+        dirty: &mut DirtyRegions<N>,
+        fs: &dyn FsProvider,
+        procs: &dyn ProcProvider,
+    ) -> DesktopAction {
         if !self.files.loaded {
             self.files.refresh(fs);
+        }
+        if !self.tasks.loaded {
+            self.tasks.self_pid = procs.current_pid();
+            self.refresh_procs(procs, dirty);
         }
         match event {
             InputEvent::Quit => DesktopAction::Quit,
@@ -722,7 +953,7 @@ impl Desktop {
                 self.on_pointer_move(x, y, dirty);
                 if button.contains(PointerButtons::LEFT) {
                     if pressed {
-                        return self.on_left_down(x, y, dirty, fs);
+                        return self.on_left_down(x, y, dirty, fs, procs);
                     } else {
                         self.on_left_up(dirty);
                     }
@@ -734,7 +965,7 @@ impl Desktop {
                 DesktopAction::None
             }
             InputEvent::KeyDown { code, scalar, mods } => {
-                self.on_key_down(code, scalar, mods, dirty, fs)
+                self.on_key_down(code, scalar, mods, dirty, fs, procs)
             }
             _ => DesktopAction::None,
         }
@@ -1076,6 +1307,7 @@ impl Desktop {
         y: i32,
         dirty: &mut DirtyRegions<N>,
         fs: &dyn FsProvider,
+        procs: &dyn ProcProvider,
     ) -> DesktopAction {
         self.left_down = true;
         dirty.add(cursor_rect(self.pointer_x, self.pointer_y));
@@ -1201,6 +1433,9 @@ impl Desktop {
                         WindowKind::Notes => {
                             self.on_notes_click(content, x, y, dirty, fs);
                         }
+                        WindowKind::Tasks => {
+                            self.on_tasks_click(content, x, y, dirty, procs);
+                        }
                         _ => {}
                     }
                     return DesktopAction::None;
@@ -1257,6 +1492,94 @@ impl Desktop {
                 self.notes.load_bytes(&buf[..got]);
             }
             dirty.add(content);
+        }
+    }
+
+    fn spawn_and_log<const N: usize>(
+        &mut self,
+        app: &str,
+        procs: &dyn ProcProvider,
+        dirty: &mut DirtyRegions<N>,
+    ) {
+        let mut msg = StackBuf::<TERM_LINE_LEN>::new();
+        match procs.spawn(app) {
+            Some(pid) => {
+                let _ = write!(msg, "spawned {app} (pid={pid})");
+                self.terminal.push_raw(msg);
+                self.refresh_procs(procs, dirty);
+            }
+            None => {
+                let _ = write!(msg, "spawn failed: {app}");
+                self.terminal.push_raw(msg);
+            }
+        }
+        self.invalidate_window_kind(WindowKind::Terminal, dirty);
+        self.invalidate_window_kind(WindowKind::Tasks, dirty);
+    }
+
+    fn kill_and_log<const N: usize>(
+        &mut self,
+        pid: u64,
+        procs: &dyn ProcProvider,
+        dirty: &mut DirtyRegions<N>,
+    ) {
+        let mut msg = StackBuf::<TERM_LINE_LEN>::new();
+        if pid == 0 || pid == self.tasks.self_pid {
+            let _ = write!(msg, "refused to kill pid={pid}");
+        } else if procs.kill(pid) {
+            let _ = write!(msg, "sent kill to pid={pid}");
+            self.refresh_procs(procs, dirty);
+        } else {
+            let _ = write!(msg, "kill failed: pid={pid}");
+        }
+        self.terminal.push_raw(msg);
+        self.invalidate_window_kind(WindowKind::Terminal, dirty);
+        self.invalidate_window_kind(WindowKind::Tasks, dirty);
+    }
+
+    fn on_tasks_click<const N: usize>(
+        &mut self,
+        content: Rect,
+        x: i32,
+        y: i32,
+        dirty: &mut DirtyRegions<N>,
+        procs: &dyn ProcProvider,
+    ) {
+        if tasks_refresh_btn(content).contains(x, y) {
+            self.refresh_procs(procs, dirty);
+            dirty.add(content);
+            return;
+        }
+        if tasks_hello_btn(content).contains(x, y) {
+            self.spawn_and_log("hello", procs, dirty);
+            return;
+        }
+        if tasks_bench_btn(content).contains(x, y) {
+            self.spawn_and_log("bench", procs, dirty);
+            return;
+        }
+        if tasks_crash_btn(content).contains(x, y) {
+            self.spawn_and_log("crash_test", procs, dirty);
+            return;
+        }
+
+        let list_y = content.y + FILE_HEADER_HEIGHT as i32 + PROC_COL_HEADER_H as i32;
+        let exits_h = tasks_exits_height(content);
+        let list_h = content
+            .height
+            .saturating_sub(FILE_HEADER_HEIGHT + PROC_COL_HEADER_H + exits_h);
+        let visible = (list_h / PROC_ROW_HEIGHT) as usize;
+        let end = (self.tasks.scroll + visible).min(self.tasks.proc_count);
+        for (row, idx) in (self.tasks.scroll..end).enumerate() {
+            let ry = list_y + row as i32 * PROC_ROW_HEIGHT as i32;
+            let p = self.tasks.procs[idx];
+            if p.pid != self.tasks.self_pid
+                && p.state != ProcState::Zombie
+                && tasks_kill_btn(content, ry).contains(x, y)
+            {
+                self.kill_and_log(p.pid, procs, dirty);
+                return;
+            }
         }
     }
 
@@ -1348,6 +1671,20 @@ impl Desktop {
                     }
                     dirty.add(content);
                 }
+                WindowKind::Tasks => {
+                    let exits_h = tasks_exits_height(content);
+                    let list_h = content
+                        .height
+                        .saturating_sub(FILE_HEADER_HEIGHT + PROC_COL_HEADER_H + exits_h);
+                    let visible = (list_h / PROC_ROW_HEIGHT) as usize;
+                    let max_scroll = self.tasks.proc_count.saturating_sub(visible);
+                    if delta > 0 {
+                        self.tasks.scroll = self.tasks.scroll.saturating_sub(1);
+                    } else {
+                        self.tasks.scroll = (self.tasks.scroll + 1).min(max_scroll);
+                    }
+                    dirty.add(content);
+                }
                 _ => {}
             }
             return;
@@ -1367,6 +1704,7 @@ impl Desktop {
         mods: Modifiers,
         dirty: &mut DirtyRegions<N>,
         fs: &dyn FsProvider,
+        procs: &dyn ProcProvider,
     ) -> DesktopAction {
         match code {
             KeyCode::Escape => return DesktopAction::Quit,
@@ -1384,7 +1722,7 @@ impl Desktop {
             }
             _ => {
                 if self.focused_kind() == Some(WindowKind::Terminal) {
-                    let action = self.on_terminal_key(code, scalar, mods, dirty, fs);
+                    let action = self.on_terminal_key(code, scalar, mods, dirty, fs, procs);
                     self.record_last_key(code, scalar, dirty);
                     return action;
                 }
@@ -1468,6 +1806,7 @@ impl Desktop {
         mods: Modifiers,
         dirty: &mut DirtyRegions<N>,
         fs: &dyn FsProvider,
+        procs: &dyn ProcProvider,
     ) -> DesktopAction {
         let mut action = DesktopAction::None;
         if mods.contains(Modifiers::CTRL)
@@ -1517,7 +1856,7 @@ impl Desktop {
                 let mut echo = StackBuf::<TERM_LINE_LEN>::new();
                 let _ = write!(echo, "> {}", cmd_buf.as_str());
                 self.terminal.push_raw(echo);
-                action = self.exec_terminal_cmd(cmd_buf.as_str(), dirty, fs);
+                action = self.exec_terminal_cmd(cmd_buf.as_str(), dirty, fs, procs);
             }
             KeyCode::Space => {
                 if self.terminal.input.insert_ascii(self.terminal.cursor, b' ') {
@@ -1605,20 +1944,37 @@ impl Desktop {
         raw: &str,
         dirty: &mut DirtyRegions<N>,
         fs: &dyn FsProvider,
+        procs: &dyn ProcProvider,
     ) -> DesktopAction {
         let cmd = raw.trim();
         if cmd.is_empty() {
             return DesktopAction::None;
         }
         if cmd == "help" {
-            self.terminal.push_line("help ls cat clear ticks grid uname");
-            self.terminal.push_line("theme font settings notes poweroff exit");
+            self.terminal.push_line("help ls cat clear ticks grid uname date");
+            self.terminal.push_line("ps run <app> spawn <app> kill <pid> tasks");
+            self.terminal.push_line("hello crash_test bench theme font settings notes");
+            self.terminal.push_line("poweroff exit");
         } else if cmd == "clear" {
             self.terminal.clear();
         } else if cmd == "uname" || cmd == "about" {
-            self.terminal.push_line("PulseOS v0.4.0 (x86_64 no_std)");
-            self.terminal.push_line("Kernel: ferrum-kernel v0.3.0");
+            self.terminal.push_line("PulseOS v0.5.0 (x86_64 no_std)");
+            self.terminal.push_line("Kernel: ferrum-kernel v0.4.0");
             self.terminal.push_line(self.mode.label());
+        } else if cmd == "date" {
+            match procs.wallclock() {
+                Some(wc) => {
+                    self.clock = Some(wc);
+                    let mut line = StackBuf::<TERM_LINE_LEN>::new();
+                    let _ = write!(
+                        line,
+                        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+                        wc.year, wc.month, wc.day, wc.hour, wc.minute, wc.second
+                    );
+                    self.terminal.push_raw(line);
+                }
+                None => self.terminal.push_line("rtc unavailable"),
+            }
         } else if cmd == "ticks" {
             let mut line = StackBuf::<TERM_LINE_LEN>::new();
             let _ = write!(line, "uptime: {}s", self.uptime_secs);
@@ -1631,6 +1987,44 @@ impl Desktop {
             self.open_window_index(4, dirty);
         } else if cmd == "notes" {
             self.open_window_index(5, dirty);
+        } else if cmd == "tasks" {
+            self.refresh_procs(procs, dirty);
+            self.open_window_index(6, dirty);
+        } else if cmd == "ps" {
+            self.refresh_procs(procs, dirty);
+            if self.tasks.proc_count == 0 {
+                self.terminal.push_line("(no processes)");
+            } else {
+                self.terminal.push_line("PID  STATE  MEM    CR3        NAME");
+                for i in 0..self.tasks.proc_count {
+                    let p = self.tasks.procs[i];
+                    let mut line = StackBuf::<TERM_LINE_LEN>::new();
+                    let _ = write!(
+                        line,
+                        "{:<4} {:<6} {:<5}K 0x{:08x} {}",
+                        p.pid,
+                        p.state.label(),
+                        p.total_kb(),
+                        p.cr3,
+                        p.name_str()
+                    );
+                    self.terminal.push_raw(line);
+                }
+            }
+        } else if cmd == "hello" || cmd == "crash_test" || cmd == "bench" {
+            self.spawn_and_log(cmd, procs, dirty);
+        } else if let Some(app) = cmd.strip_prefix("run ").or_else(|| cmd.strip_prefix("spawn ")) {
+            let app = app.trim();
+            if app.is_empty() {
+                self.terminal.push_line("usage: run <app>");
+            } else {
+                self.spawn_and_log(app, procs, dirty);
+            }
+        } else if let Some(arg) = cmd.strip_prefix("kill ") {
+            match arg.trim().parse::<u64>() {
+                Ok(pid) => self.kill_and_log(pid, procs, dirty),
+                Err(_) => self.terminal.push_line("usage: kill <pid>"),
+            }
         } else if let Some(arg) = cmd.strip_prefix("theme ") {
             match arg.trim() {
                 "dark" => self.set_theme(ThemeKind::PulseDark, dirty),
@@ -1726,7 +2120,7 @@ impl Desktop {
 
         surface.fill_rounded_rect(Rect::new(12, 8, 18, 18), 5, self.theme.accent);
         surface.draw_text(38, 8, "PulseOS", self.theme.panel_text, 1);
-        surface.draw_text(38, 19, "desktop v0.4", self.theme.panel_muted, 1);
+        surface.draw_text(38, 19, "desktop v0.5", self.theme.panel_muted, 1);
 
         for idx in 0..self.window_count {
             if let Some(win) = self.windows[idx].as_ref() {
@@ -1767,9 +2161,17 @@ impl Desktop {
         surface.draw_text(power.x + 10, power.y + 7, "Power", self.theme.panel_text, 1);
 
         let mut right_buf = StackBuf::<32>::new();
-        let mins = self.uptime_secs / 60;
-        let secs = self.uptime_secs % 60;
-        let _ = write!(right_buf, "up {:02}:{:02}  d:{}", mins, secs, self.last_dirty_count);
+        if let Some(wc) = self.clock {
+            let _ = write!(
+                right_buf,
+                "{:02}:{:02}:{:02}  d:{}",
+                wc.hour, wc.minute, wc.second, self.last_dirty_count
+            );
+        } else {
+            let mins = self.uptime_secs / 60;
+            let secs = self.uptime_secs % 60;
+            let _ = write!(right_buf, "up {:02}:{:02}  d:{}", mins, secs, self.last_dirty_count);
+        }
         let text_w = right_buf.as_str().len() as i32 * 8;
         surface.draw_text(
             power.x - text_w - 12,
@@ -1890,6 +2292,7 @@ impl Desktop {
                 WindowKind::Terminal => self.draw_terminal_content(surface, content, focused),
                 WindowKind::Settings => self.draw_settings_content(surface, content, bg_cached),
                 WindowKind::Notes => self.draw_notes_content(surface, content, focused),
+                WindowKind::Tasks => self.draw_tasks_content(surface, content),
             }
             surface.set_clip(clip);
         }
@@ -1920,18 +2323,18 @@ impl Desktop {
     fn draw_welcome_content(&self, surface: &mut Surface<'_>, content: Rect) {
         let x = content.x + 18;
         let y = content.y + 16;
-        surface.draw_text(x, y, "PulseOS v0.4.0", self.theme.panel_text, 2);
+        surface.draw_text(x, y, "PulseOS v0.5.0", self.theme.panel_text, 2);
         surface.draw_text(
             x,
             y + 26,
-            "8x16 font, resize, themes & cache.",
+            "Multi-process ELF64 & Task Manager.",
             self.theme.panel_muted,
             1,
         );
         surface.draw_text(
             x,
             y + 42,
-            "Dbl-click title bar to maximize.",
+            "Try: run crash_test in Terminal!",
             self.theme.cyan,
             1,
         );
@@ -1970,7 +2373,7 @@ impl Desktop {
         surface.draw_text(
             x + 12,
             y + 140,
-            "Kernel: ferrum-kernel v0.3.0",
+            "Kernel: ferrum-kernel v0.4.0",
             self.theme.amber,
             1,
         );
@@ -2019,7 +2422,15 @@ impl Desktop {
         y += SYSINFO_ROW_STEP;
 
         line.clear();
-        let _ = write!(line, "Uptime     : {}s", self.uptime_secs);
+        if let Some(wc) = self.clock {
+            let _ = write!(
+                line,
+                "UTC        : {:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                wc.year, wc.month, wc.day, wc.hour, wc.minute, wc.second
+            );
+        } else {
+            let _ = write!(line, "Uptime     : {}s", self.uptime_secs);
+        }
         surface.draw_text(x, y, line.as_str(), self.theme.panel_text, 1);
         y += 22;
 
@@ -2313,7 +2724,7 @@ impl Desktop {
         surface.draw_text(
             x + 12,
             content.y + 182,
-            "PulseOS v0.4.0 / ferrum v0.3.0",
+            "PulseOS v0.5.0 / ferrum v0.4.0",
             self.theme.panel_muted,
             1,
         );
@@ -2372,6 +2783,172 @@ impl Desktop {
             r += 1;
         }
     }
+
+    fn draw_tasks_content(&self, surface: &mut Surface<'_>, content: Rect) {
+        let header = Rect::new(content.x, content.y, content.width, FILE_HEADER_HEIGHT);
+        surface.fill_rect(header, self.theme.win_header_bg);
+        surface.fill_rect(
+            Rect::new(content.x, content.y + FILE_HEADER_HEIGHT as i32 - 1, content.width, 1),
+            self.theme.win_border,
+        );
+
+        let ref_btn = tasks_refresh_btn(content);
+        surface.fill_rounded_rect(ref_btn, 4, self.theme.button_bg);
+        surface.stroke_rounded_rect(ref_btn, 4, self.theme.button_border);
+        surface.draw_text(ref_btn.x + 8, ref_btn.y + 7, "Ref", self.theme.panel_text, 1);
+
+        let hello_btn = tasks_hello_btn(content);
+        surface.fill_rounded_rect(hello_btn, 4, self.theme.button_bg);
+        surface.stroke_rounded_rect(hello_btn, 4, self.theme.mint);
+        surface.draw_text(hello_btn.x + 8, hello_btn.y + 7, "Hello", self.theme.mint, 1);
+
+        let bench_btn = tasks_bench_btn(content);
+        surface.fill_rounded_rect(bench_btn, 4, self.theme.button_bg);
+        surface.stroke_rounded_rect(bench_btn, 4, self.theme.cyan);
+        surface.draw_text(bench_btn.x + 8, bench_btn.y + 7, "Bench", self.theme.cyan, 1);
+
+        let crash_btn = tasks_crash_btn(content);
+        surface.fill_rounded_rect(crash_btn, 4, Color::rgba(0xEF, 0x44, 0x44, 0x26));
+        surface.stroke_rounded_rect(crash_btn, 4, self.theme.danger);
+        surface.draw_text(crash_btn.x + 8, crash_btn.y + 7, "Crash", self.theme.danger, 1);
+
+        let mut summary = StackBuf::<24>::new();
+        let _ = write!(summary, "{} proc", self.tasks.proc_count);
+        let sw = summary.as_str().len() as i32 * 8;
+        surface.draw_text(
+            content.x + content.width as i32 - sw - 12,
+            content.y + 12,
+            summary.as_str(),
+            self.theme.panel_muted,
+            1,
+        );
+
+        let col_y = content.y + FILE_HEADER_HEIGHT as i32;
+        surface.fill_rect(
+            Rect::new(content.x, col_y, content.width, PROC_COL_HEADER_H),
+            self.theme.inset_bg,
+        );
+        surface.fill_rect(
+            Rect::new(content.x, col_y + PROC_COL_HEADER_H as i32 - 1, content.width, 1),
+            self.theme.win_border,
+        );
+        surface.draw_text(
+            content.x + 12,
+            col_y + 6,
+            "PID  NAME         STATE  CR3         MEM",
+            self.theme.amber,
+            1,
+        );
+
+        let exits_h = tasks_exits_height(content);
+        let list_y = col_y + PROC_COL_HEADER_H as i32;
+        let list_h = content
+            .height
+            .saturating_sub(FILE_HEADER_HEIGHT + PROC_COL_HEADER_H + exits_h);
+        let visible = (list_h / PROC_ROW_HEIGHT) as usize;
+        let end = (self.tasks.scroll + visible).min(self.tasks.proc_count);
+
+        if self.tasks.proc_count == 0 {
+            surface.draw_text(
+                content.x + 14,
+                list_y + 10,
+                "(no process data in this mode)",
+                self.theme.panel_muted,
+                1,
+            );
+        } else {
+            for (row, idx) in (self.tasks.scroll..end).enumerate() {
+                let p = self.tasks.procs[idx];
+                let ry = list_y + row as i32 * PROC_ROW_HEIGHT as i32;
+                if row % 2 == 1 {
+                    surface.fill_rect(
+                        Rect::new(content.x, ry, content.width, PROC_ROW_HEIGHT),
+                        self.theme.row_alt,
+                    );
+                }
+
+                let mut row_text = StackBuf::<64>::new();
+                let _ = write!(
+                    row_text,
+                    "{:<4} {:<12} {:<6} 0x{:08x} {:>4}K",
+                    p.pid,
+                    p.name_str(),
+                    p.state.label(),
+                    p.cr3,
+                    p.total_kb()
+                );
+                let text_col = match p.state {
+                    ProcState::Running => self.theme.mint,
+                    ProcState::Ready => self.theme.cyan,
+                    ProcState::Zombie => self.theme.amber,
+                };
+                surface.draw_text(content.x + 12, ry + 6, row_text.as_str(), text_col, 1);
+
+                if p.pid == self.tasks.self_pid {
+                    surface.draw_text(
+                        content.x + content.width as i32 - 48,
+                        ry + 6,
+                        "self",
+                        self.theme.panel_muted,
+                        1,
+                    );
+                } else if p.state != ProcState::Zombie {
+                    let kb = tasks_kill_btn(content, ry);
+                    surface.fill_rounded_rect(kb, 3, Color::rgba(0xEF, 0x44, 0x44, 0x26));
+                    surface.stroke_rounded_rect(kb, 3, self.theme.danger);
+                    surface.draw_text(kb.x + 6, kb.y + 4, "Kill", self.theme.panel_text, 1);
+                }
+            }
+        }
+
+        if exits_h > 0 {
+            let ex_y = content.y + content.height as i32 - exits_h as i32;
+            surface.fill_rect(Rect::new(content.x, ex_y, content.width, exits_h), self.theme.inset_bg);
+            surface.fill_rect(Rect::new(content.x, ex_y, content.width, 1), self.theme.win_border);
+            surface.draw_text(content.x + 12, ex_y + 6, "RECENT EXITS", self.theme.panel_muted, 1);
+            if self.tasks.exit_count == 0 {
+                surface.draw_text(
+                    content.x + 12,
+                    ex_y + 22,
+                    "Launch Hello, Bench, or Crash to test isolation.",
+                    self.theme.panel_muted,
+                    1,
+                );
+            } else {
+                let max_rows = ((exits_h.saturating_sub(20)) / 14) as usize;
+                let show = self.tasks.exit_count.min(max_rows);
+                for i in 0..show {
+                    let rec = &self.tasks.exits[i];
+                    let mut line = StackBuf::<64>::new();
+                    let tag = if rec.exit_code == EXIT_CODE_PAGE_FAULT {
+                        " (#PF isolated)"
+                    } else if rec.exit_code == EXIT_CODE_KILLED {
+                        " (killed)"
+                    } else if rec.exit_code == 0 {
+                        " (ok)"
+                    } else {
+                        ""
+                    };
+                    let _ = write!(
+                        line,
+                        "pid {:<3} {:<12} exit={}{}",
+                        rec.pid,
+                        rec.name.as_str(),
+                        rec.exit_code,
+                        tag
+                    );
+                    let col = if rec.exit_code == EXIT_CODE_PAGE_FAULT {
+                        self.theme.danger
+                    } else if rec.exit_code == EXIT_CODE_KILLED {
+                        self.theme.amber
+                    } else {
+                        self.theme.mint
+                    };
+                    surface.draw_text(content.x + 12, ex_y + 22 + i as i32 * 14, line.as_str(), col, 1);
+                }
+            }
+        }
+    }
 }
 
 fn join_path<const N: usize>(base: &str, name: &str, out: &mut StackBuf<N>) {
@@ -2417,6 +2994,30 @@ const fn settings_font_btn(content: Rect, idx: usize) -> Rect {
 
 const fn settings_grid_btn(content: Rect) -> Rect {
     Rect::new(content.x + 224, content.y + 104, 114, 26)
+}
+
+const fn tasks_refresh_btn(content: Rect) -> Rect {
+    Rect::new(content.x + 10, content.y + 5, 42, 22)
+}
+
+const fn tasks_hello_btn(content: Rect) -> Rect {
+    Rect::new(content.x + 58, content.y + 5, 56, 22)
+}
+
+const fn tasks_bench_btn(content: Rect) -> Rect {
+    Rect::new(content.x + 120, content.y + 5, 56, 22)
+}
+
+const fn tasks_crash_btn(content: Rect) -> Rect {
+    Rect::new(content.x + 182, content.y + 5, 56, 22)
+}
+
+const fn tasks_kill_btn(content: Rect, row_y: i32) -> Rect {
+    Rect::new(content.x + content.width as i32 - 54, row_y + 2, 44, 16)
+}
+
+const fn tasks_exits_height(content: Rect) -> u32 {
+    if content.height >= 200 { 96 } else { 0 }
 }
 
 const fn rect_contains(outer: Rect, inner: Rect) -> bool {

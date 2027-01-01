@@ -1,6 +1,6 @@
 use core::fmt::{self, Write};
 
-use pulse_abi::{DamageRect, FbInfo, FsDirEntry, InputEvent, MAX_WRITE_LEN};
+use pulse_abi::{DamageRect, FbInfo, FsDirEntry, InputEvent, MAX_WRITE_LEN, ProcInfo, WallClock};
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 use core::arch::asm;
@@ -8,8 +8,9 @@ use core::arch::asm;
 use core::mem::MaybeUninit;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 use pulse_abi::{
-    ERR_SYSCALL, SYS_CLOSE, SYS_EXIT, SYS_FB_INFO, SYS_FB_PRESENT, SYS_MMAP, SYS_MUNMAP, SYS_OPEN,
-    SYS_POLL_EVENT, SYS_POWEROFF, SYS_READ, SYS_READDIR, SYS_TICKS, SYS_WRITE, SYS_YIELD,
+    ERR_SYSCALL, SYS_CLOSE, SYS_EXIT, SYS_FB_INFO, SYS_FB_PRESENT, SYS_GETPID, SYS_KILL, SYS_MMAP,
+    SYS_MUNMAP, SYS_OPEN, SYS_POLL_EVENT, SYS_POWEROFF, SYS_PS, SYS_READ, SYS_READDIR, SYS_SPAWN,
+    SYS_TICKS, SYS_WAIT, SYS_WALLCLOCK, SYS_WRITE, SYS_YIELD,
 };
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -335,6 +336,83 @@ pub fn fs_readdir(path: &str, index: usize) -> Option<FsDirEntry> {
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
 pub fn fs_readdir(_path: &str, _index: usize) -> Option<FsDirEntry> {
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn getpid() -> u64 {
+    let ret = unsafe { syscall0(SYS_GETPID) };
+    if ret == ERR_SYSCALL { 0 } else { ret }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn getpid() -> u64 {
+    0
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn spawn(path: &str) -> Option<u64> {
+    let ret = unsafe { syscall2(SYS_SPAWN, path.as_ptr() as u64, path.len() as u64) };
+    if ret == ERR_SYSCALL { None } else { Some(ret) }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn spawn(_path: &str) -> Option<u64> {
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn wait_pid(pid: u64) -> Option<u64> {
+    let ret = unsafe { syscall1(SYS_WAIT, pid) };
+    if ret == ERR_SYSCALL { None } else { Some(ret) }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn wait_pid(_pid: u64) -> Option<u64> {
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn kill(pid: u64) -> bool {
+    let ret = unsafe { syscall1(SYS_KILL, pid) };
+    ret != ERR_SYSCALL
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn kill(_pid: u64) -> bool {
+    false
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn ps(index: usize) -> Option<ProcInfo> {
+    let mut info = MaybeUninit::<ProcInfo>::uninit();
+    let ret = unsafe { syscall2(SYS_PS, index as u64, info.as_mut_ptr() as u64) };
+    if ret == 1 {
+        Some(unsafe { info.assume_init() })
+    } else {
+        None
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn ps(_index: usize) -> Option<ProcInfo> {
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn wallclock() -> Option<WallClock> {
+    let mut clock = MaybeUninit::<WallClock>::uninit();
+    let ret = unsafe { syscall1(SYS_WALLCLOCK, clock.as_mut_ptr() as u64) };
+    if ret == 0 {
+        let value = unsafe { clock.assume_init() };
+        if value.is_valid() { Some(value) } else { None }
+    } else {
+        None
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn wallclock() -> Option<WallClock> {
     None
 }
 

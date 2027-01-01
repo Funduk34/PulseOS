@@ -16,6 +16,7 @@ pub enum WindowKind {
     Terminal,
     Settings,
     Notes,
+    Tasks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

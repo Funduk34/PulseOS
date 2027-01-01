@@ -3,7 +3,9 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
-use pulse_abi::{DamageRect, FbInfo, InputEvent, KeyCode, Modifiers, PixelFormat, PointerButtons};
+use pulse_abi::{
+    DamageRect, FbInfo, InputEvent, KeyCode, Modifiers, PixelFormat, PointerButtons, WallClock,
+};
 use pulse_gfx::DisplaySink;
 
 type HWND = *mut c_void;
@@ -164,10 +166,23 @@ struct PAINTSTRUCT {
     rgb_reserved: [u8; 32],
 }
 
+#[repr(C)]
+struct SYSTEMTIME {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(module_name: *const u16) -> HINSTANCE;
     fn GetTickCount64() -> u64;
+    fn GetSystemTime(system_time: *mut SYSTEMTIME);
     fn Sleep(milliseconds: u32);
 }
 
@@ -360,6 +375,22 @@ impl Win32Window {
 
     pub fn ticks_ms() -> u64 {
         unsafe { GetTickCount64() }
+    }
+
+    pub fn wallclock_utc() -> WallClock {
+        let mut st: SYSTEMTIME = unsafe { zeroed() };
+        unsafe {
+            GetSystemTime(&mut st);
+        }
+        WallClock {
+            year: st.w_year,
+            month: st.w_month as u8,
+            day: st.w_day as u8,
+            hour: st.w_hour as u8,
+            minute: st.w_minute as u8,
+            second: st.w_second as u8,
+            weekday: st.w_day_of_week as u8,
+        }
     }
 
     pub fn sleep_ms(ms: u32) {

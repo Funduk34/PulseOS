@@ -7,7 +7,9 @@ use core::slice;
 
 use pulse_gfx::{DirtyRegions, Surface};
 use pulse_rt::{DebugConsole, PROT_READ, PROT_WRITE};
-use pulse_ui::{Desktop, DesktopAction, FsDirEntry, FsProvider, RuntimeMode};
+use pulse_ui::{
+    Desktop, DesktopAction, FsDirEntry, FsProvider, ProcInfo, ProcProvider, RuntimeMode, WallClock,
+};
 
 const MS_PER_TICK: u64 = 10;
 
@@ -44,10 +46,48 @@ impl FsProvider for KernelFs {
     }
 }
 
+struct KernelProcs;
+
+impl ProcProvider for KernelProcs {
+    fn current_pid(&self) -> u64 {
+        pulse_rt::getpid()
+    }
+
+    fn list_procs(&self, out: &mut [ProcInfo]) -> usize {
+        let mut count = 0usize;
+        while count < out.len() {
+            match pulse_rt::ps(count) {
+                Some(info) => {
+                    out[count] = info;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        count
+    }
+
+    fn spawn(&self, path: &str) -> Option<u64> {
+        pulse_rt::spawn(path)
+    }
+
+    fn wait_pid(&self, pid: u64) -> Option<u64> {
+        pulse_rt::wait_pid(pid)
+    }
+
+    fn kill(&self, pid: u64) -> bool {
+        pulse_rt::kill(pid)
+    }
+
+    fn wallclock(&self) -> Option<WallClock> {
+        pulse_rt::wallclock()
+    }
+}
+
 #[unsafe(link_section = ".text._start")]
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    pulse_rt::write_str("pulse desktop v0.4 starting\n");
+    pulse_rt::write_str("pulse desktop v0.5 starting\n");
 
     let info = match pulse_rt::fb_info() {
         Some(fb) => fb,
@@ -88,9 +128,11 @@ pub extern "C" fn _start() -> ! {
     let mut bg_pixels = bg_ptr.map(|ptr| unsafe { slice::from_raw_parts_mut(ptr as *mut u32, pixel_count) });
 
     let fs = KernelFs;
+    let procs = KernelProcs;
     let mut desktop = Desktop::with_mode(width, height, RuntimeMode::Ring3Kernel);
     desktop.load_fs(&fs);
     let mut dirty = DirtyRegions::<32>::with_size(width, height);
+    desktop.sync_runtime(&procs, &mut dirty);
     desktop.invalidate_all(&mut dirty);
 
     let start_ticks = pulse_rt::ticks();
@@ -98,9 +140,10 @@ pub extern "C" fn _start() -> ! {
     loop {
         let now_ms = pulse_rt::ticks().saturating_sub(start_ticks).saturating_mul(MS_PER_TICK);
         desktop.set_time_ms(now_ms, &mut dirty);
+        desktop.sync_runtime(&procs, &mut dirty);
 
         while let Some(event) = pulse_rt::poll_event() {
-            match desktop.handle_event_with_fs(event, &mut dirty, &fs) {
+            match desktop.handle_event_with_providers(event, &mut dirty, &fs, &procs) {
                 DesktopAction::None => {}
                 DesktopAction::Quit => {
                     pulse_rt::write_str("pulse desktop exit\n");

@@ -11,10 +11,12 @@ const USER_TARGET: &str = "x86_64-unknown-none";
 const QEMU_DEFAULT_PATH: &str = r"C:\Program Files\qemu\qemu-system-x86_64.exe";
 const OVMF_DEFAULT_PATH: &str = r"C:\Program Files\qemu\share\edk2-x86_64-code.fd";
 
-const WELCOME_TXT: &[u8] = b"Welcome to PulseOS v0.4.0\n\nRunning in Ring 3 on ferrum-kernel v0.3.0.\nBackbuffer and wallpaper cached via SYS_MMAP.\nRoot filesystem mounted from ustar initrd.\n\nTry Settings, Notes, Files, and Terminal.\n";
-const ABOUT_TXT: &[u8] = b"PulseOS v0.4.0\nArch   : x86_64 (no_std, zero external crates)\nKernel : ferrum-kernel v0.3.0 (PAT WC, mmap, VFS)\nDisplay: XRGB8888 compositor + 8x16 font + themes\nInput  : PS/2 keyboard IRQ1 + wheel mouse IRQ12\n";
-const ROADMAP_TXT: &[u8] = b"PulseOS Roadmap\n\n[x] v0.1 - pulse-abi, pulse-gfx, pulse-ui, ELF64\n[x] v0.2 - targeted redraw, culling, release LTO\n[x] v0.3 - mmap backbuffer, initrd VFS, Files, Terminal\n[x] v0.4 - 8x16 font, resize/max/min, themes, Notes\n[ ] v0.5 - multi-process apps, spawn/wait, crash demo\n[ ] v0.6 - IPC/shm compositor, writable RAMFS\n";
+const WELCOME_TXT: &[u8] = b"Welcome to PulseOS v0.5.0\n\nRunning in Ring 3 on ferrum-kernel v0.4.0.\nPreemptive multi-process ELF64 execution.\nTry Task Manager and 'run crash_test' in Terminal!\n";
+const ABOUT_TXT: &[u8] = b"PulseOS v0.5.0\nArch   : x86_64 (no_std, zero external crates)\nKernel : ferrum-kernel v0.4.0 (PCB, swapgs, spawn, RTC)\nDisplay: XRGB8888 compositor + 8x16 font + themes\nApps   : desktop, hello, crash_test, bench\n";
+const ROADMAP_TXT: &[u8] = b"PulseOS Roadmap\n\n[x] v0.1 - pulse-abi, pulse-gfx, pulse-ui, ELF64\n[x] v0.2 - targeted redraw, culling, release LTO\n[x] v0.3 - mmap backbuffer, initrd VFS, Files, Terminal\n[x] v0.4 - 8x16 font, resize/max/min, themes, Notes\n[x] v0.5 - multi-process apps, Task Manager, RTC, crash demo\n[ ] v0.6 - IPC/shm compositor, writable RAMFS\n";
 const SHORTCUTS_TXT: &[u8] = b"Shortcuts\n\nF1-F4   : Welcome, SysInfo, Files, Terminal\nDblClk  : Maximize / restore window\nUp/Down : Terminal command history\nTab     : Complete cmd/file or cycle focus\nCtrl+L  : Clear terminal\nWheel   : Scroll Files / Terminal\nEsc     : Exit\n";
+
+const USER_APPS: [&str; 4] = ["desktop", "hello", "crash_test", "bench"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -54,11 +56,11 @@ fn profile_dir(release: bool) -> &'static str {
     if release { "release" } else { "debug" }
 }
 
-fn desktop_elf_path(root: &Path, release: bool) -> PathBuf {
+fn user_app_elf_path(root: &Path, name: &str, release: bool) -> PathBuf {
     root.join("target")
         .join(USER_TARGET)
         .join(profile_dir(release))
-        .join("desktop")
+        .join(name)
 }
 
 fn resolve_ferrum_kernel_dir(root: &Path) -> Result<PathBuf, String> {
@@ -109,15 +111,16 @@ fn run_cargo(root: &Path, args: &[&str], label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_desktop_elf(root: &Path, release: bool) -> Result<(PathBuf, Vec<u8>), String> {
-    let elf_path = desktop_elf_path(root, release);
+fn validate_user_elf(root: &Path, name: &str, release: bool) -> Result<(PathBuf, Vec<u8>), String> {
+    let elf_path = user_app_elf_path(root, name, release);
     let bytes = fs::read(&elf_path)
         .map_err(|e| format!("failed to read {}: {e}", elf_path.display()))?;
     let report = elf::validate_elf64(&bytes)
-        .map_err(|e| format!("invalid desktop ELF64 ({}): {e}", elf_path.display()))?;
+        .map_err(|e| format!("invalid {name} ELF64 ({}): {e}", elf_path.display()))?;
 
     println!(
-        "elf64 ok [{}]: {} ({} bytes, entry={:#x}, segments={})",
+        "elf64 ok [{}:{}]: {} ({} bytes, entry={:#x}, segments={})",
+        name,
         profile_dir(release),
         elf_path.display(),
         report.file_size,
@@ -139,9 +142,20 @@ fn validate_desktop_elf(root: &Path, release: bool) -> Result<(PathBuf, Vec<u8>)
     Ok((elf_path, bytes))
 }
 
-fn build_initrd(desktop_bytes: &[u8]) -> Result<Vec<u8>, String> {
+fn validate_all_user_elfs(root: &Path, release: bool) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    let mut apps = Vec::with_capacity(USER_APPS.len());
+    for name in USER_APPS {
+        let (_path, bytes) = validate_user_elf(root, name, release)?;
+        apps.push((name, bytes));
+    }
+    Ok(apps)
+}
+
+fn build_initrd(apps: &[(&'static str, Vec<u8>)]) -> Result<Vec<u8>, String> {
     let mut archive = tar::TarArchive::new();
-    archive.add_file("desktop", desktop_bytes)?;
+    for (name, bytes) in apps {
+        archive.add_file(name, bytes)?;
+    }
     archive.add_file("welcome.txt", WELCOME_TXT)?;
     archive.add_file("about.txt", ABOUT_TXT)?;
     archive.add_dir("notes")?;
@@ -163,19 +177,25 @@ fn build_target_crates(root: &Path, release: bool) -> Result<(), String> {
         "pulse-rt",
         "-p",
         "desktop",
+        "-p",
+        "hello",
+        "-p",
+        "crash_test",
+        "-p",
+        "bench",
         "--target",
         USER_TARGET,
     ];
     if release {
         args.push("--release");
     }
-    run_cargo(root, &args, "os crates and desktop target build")
+    run_cargo(root, &args, "os crates and user apps target build")
 }
 
 fn run_build(release: bool) -> Result<(), String> {
     let root = workspace_root();
     build_target_crates(&root, release)?;
-    let _ = validate_desktop_elf(&root, release)?;
+    let _ = validate_all_user_elfs(&root, release)?;
     let mut sim_args = vec!["build", "-p", "pulse-sim"];
     if release {
         sim_args.push("--release");
@@ -223,8 +243,8 @@ fn resolve_kernel_bin(kernel_dir: &Path, release: bool) -> Option<PathBuf> {
 fn run_stage(release: bool) -> Result<PathBuf, String> {
     let root = workspace_root();
     build_target_crates(&root, release)?;
-    let (_desktop_path, desktop_bytes) = validate_desktop_elf(&root, release)?;
-    let initrd_bytes = build_initrd(&desktop_bytes)?;
+    let apps = validate_all_user_elfs(&root, release)?;
+    let initrd_bytes = build_initrd(&apps)?;
     let kernel_dir = resolve_ferrum_kernel_dir(&root)?;
 
     let esp_dir = root.join("target").join("esp");
@@ -347,7 +367,7 @@ fn run_check(release: bool) -> Result<(), String> {
         "workspace host tests",
     )?;
     build_target_crates(&root, release)?;
-    let _ = validate_desktop_elf(&root, release)?;
+    let _ = validate_all_user_elfs(&root, release)?;
     let mut sim_args = vec!["check", "-p", "pulse-sim"];
     if release {
         sim_args.push("--release");

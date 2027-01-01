@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "bench"
+version = "0.1.0"
+dependencies = [
+ "pulse-rt",
+]
+
+[[package]]
+name = "crash_test"
+version = "0.1.0"
+dependencies = [
+ "pulse-rt",
+]
+
+[[package]]
 name = "desktop"
 version = "0.1.0"
 dependencies = [
@@ -10,6 +24,13 @@ dependencies = [
  "pulse-gfx",
  "pulse-rt",
  "pulse-ui",
+]
+
+[[package]]
+name = "hello"
+version = "0.1.0"
+dependencies = [
+ "pulse-rt",
 ]
 
 [[package]]

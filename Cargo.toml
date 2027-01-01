@@ -6,6 +6,9 @@ members = [
     "crates/pulse-rt",
     "crates/pulse-ui",
     "apps/desktop",
+    "apps/hello",
+    "apps/crash_test",
+    "apps/bench",
     "sim/pulse-sim",
     "xtask",
 ]

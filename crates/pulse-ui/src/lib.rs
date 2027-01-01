@@ -3,11 +3,16 @@
 pub mod cursor;
 pub mod desktop;
 pub mod fs;
+pub mod proc;
 pub mod theme;
 pub mod window;
 
 pub use desktop::{Desktop, DesktopAction, MAX_WINDOWS, PANEL_HEIGHT, RuntimeMode};
 pub use fs::{FS_KIND_DIR, FS_KIND_FILE, FsDirEntry, FsProvider, NullFs, make_dir_entry};
+pub use proc::{
+    EXIT_CODE_KILLED, EXIT_CODE_PAGE_FAULT, NullProcs, ProcInfo, ProcProvider, ProcState,
+    WallClock, make_proc_info,
+};
 pub use pulse_gfx::FontKind;
 pub use theme::{OCEAN_DARK, PULSE_DARK, PULSE_LIGHT, Theme, ThemeKind};
 pub use window::{TITLE_BAR_HEIGHT, Window, WindowHit, WindowKind};
@@ -51,6 +56,7 @@ mod tests {
         assert_eq!(desktop.window_visible(4), Some(true));
         assert_eq!(desktop.window_visible(5), Some(false));
         assert_eq!(desktop.window_visible(6), Some(false));
+        assert_eq!(desktop.window_visible(7), Some(false));
         assert_eq!(desktop.focused_window_id(), Some(4));
     }
 
@@ -420,5 +426,139 @@ mod tests {
         let mut surface = Surface::new(&mut buf, W, H, W as usize).expect("surface");
         desktop.render_dirty_with_bg(&mut surface, &dirty, Some(&bg));
         assert!(buf.iter().any(|&px| px != 0));
+    }
+
+    #[test]
+    fn task_manager_reaps_zombie_and_updates_rtc() {
+        use core::cell::Cell;
+
+        struct MockProcs {
+            reaped: Cell<bool>,
+            spawned: Cell<u64>,
+            killed: Cell<u64>,
+        }
+
+        impl ProcProvider for MockProcs {
+            fn current_pid(&self) -> u64 {
+                1
+            }
+
+            fn list_procs(&self, out: &mut [ProcInfo]) -> usize {
+                out[0] = make_proc_info(1, "desktop", ProcState::Running, 0x1000, 32, 16, 0);
+                if !self.reaped.get() {
+                    out[1] = make_proc_info(
+                        2,
+                        "crash_test",
+                        ProcState::Zombie,
+                        0x2000,
+                        4,
+                        0,
+                        EXIT_CODE_PAGE_FAULT,
+                    );
+                    2
+                } else {
+                    1
+                }
+            }
+
+            fn spawn(&self, path: &str) -> Option<u64> {
+                if path == "hello" {
+                    self.spawned.set(3);
+                    Some(3)
+                } else {
+                    None
+                }
+            }
+
+            fn wait_pid(&self, pid: u64) -> Option<u64> {
+                if pid == 2 {
+                    self.reaped.set(true);
+                    Some(EXIT_CODE_PAGE_FAULT)
+                } else {
+                    None
+                }
+            }
+
+            fn kill(&self, pid: u64) -> bool {
+                self.killed.set(pid);
+                pid == 3
+            }
+
+            fn wallclock(&self) -> Option<WallClock> {
+                Some(WallClock {
+                    year: 2027,
+                    month: 1,
+                    day: 1,
+                    hour: 13,
+                    minute: 40,
+                    second: 5,
+                    weekday: 5,
+                })
+            }
+        }
+
+        let procs = MockProcs {
+            reaped: Cell::new(false),
+            spawned: Cell::new(0),
+            killed: Cell::new(0),
+        };
+        let mut desktop = Desktop::new(1024, 640);
+        let mut dirty = DirtyRegions::<32>::with_size(1024, 640);
+        desktop.sync_runtime(&procs, &mut dirty);
+        assert!(procs.reaped.get());
+        assert_eq!(desktop.proc_count(), 1);
+        assert_eq!(desktop.exit_record_count(), 1);
+        assert_eq!(desktop.last_exit_code(), Some(EXIT_CODE_PAGE_FAULT));
+        assert_eq!(desktop.wallclock().map(|w| w.hour), Some(13));
+
+        for ch in "run hello".chars() {
+            let code = if ch == ' ' { KeyCode::Space } else { KeyCode::Char };
+            desktop.handle_event_with_providers(
+                InputEvent::KeyDown {
+                    code,
+                    scalar: ch as u32,
+                    mods: Modifiers::NONE,
+                },
+                &mut dirty,
+                &NullFs,
+                &procs,
+            );
+        }
+        desktop.handle_event_with_providers(
+            InputEvent::KeyDown {
+                code: KeyCode::Enter,
+                scalar: 0,
+                mods: Modifiers::NONE,
+            },
+            &mut dirty,
+            &NullFs,
+            &procs,
+        );
+        assert_eq!(procs.spawned.get(), 3);
+
+        for ch in "kill 3".chars() {
+            let code = if ch == ' ' { KeyCode::Space } else { KeyCode::Char };
+            desktop.handle_event_with_providers(
+                InputEvent::KeyDown {
+                    code,
+                    scalar: ch as u32,
+                    mods: Modifiers::NONE,
+                },
+                &mut dirty,
+                &NullFs,
+                &procs,
+            );
+        }
+        desktop.handle_event_with_providers(
+            InputEvent::KeyDown {
+                code: KeyCode::Enter,
+                scalar: 0,
+                mods: Modifiers::NONE,
+            },
+            &mut dirty,
+            &NullFs,
+            &procs,
+        );
+        assert_eq!(procs.killed.get(), 3);
     }
 }
